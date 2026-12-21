@@ -1,0 +1,96 @@
+"""任务状态层的数据结构。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+
+class TaskStatus(StrEnum):
+    """任务生命周期状态。"""
+
+    TODO = "todo"
+    IN_PROGRESS = "in_progress"
+    BLOCKED = "blocked"
+    NEEDS_USER = "needs_user"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class Task:
+    """任务的当前快照。"""
+
+    task_id: str
+    project_id: str
+    goal: str
+    status: str
+    next_action: str | None
+    blocker: str | None
+    owner: str | None
+    revision: int
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "project_id": self.project_id,
+            "goal": self.goal,
+            "status": self.status,
+            "next_action": self.next_action,
+            "blocker": self.blocker,
+            "owner": self.owner,
+            "revision": self.revision,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
+class TaskEvent:
+    """一次任务快照变更。"""
+
+    event_id: str
+    task_id: str
+    revision: int
+    event_type: str
+    before: dict[str, Any] | None
+    after: dict[str, Any]
+    actor: str
+    recorded_at: str
+    reason: str | None
+    evidence_refs: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "task_id": self.task_id,
+            "revision": self.revision,
+            "event_type": self.event_type,
+            "before": self.before,
+            "after": self.after,
+            "actor": self.actor,
+            "recorded_at": self.recorded_at,
+            "reason": self.reason,
+            "evidence_refs": list(self.evidence_refs),
+        }
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """供下一个 Agent 接续工作的有限任务上下文。"""
+
+    schema_version: int
+    task: Task
+    events: tuple[TaskEvent, ...]
+    has_more_events: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "task": self.task.to_dict(),
+            "events": [event.to_dict() for event in self.events],
+            "has_more_events": self.has_more_events,
+        }
