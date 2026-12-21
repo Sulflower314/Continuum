@@ -119,15 +119,19 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
     if store is not None:
         store.open()
     try:
-        checkpoint = store.get_checkpoint(str(path)) if store is not None else None
+        checkpoint_key = f"{path.resolve()}|source={source_name}"
+        checkpoint = store.get_checkpoint(checkpoint_key) if store is not None else None
         file_size = path.stat().st_size
         start_offset = 0
         start_line = 0
+        prefix_hasher = hashlib.sha256()
         if checkpoint is not None and _checkpoint_is_valid(path, checkpoint, file_size):
             if checkpoint["completed"] and checkpoint["file_size"] == file_size:
                 return ImportReport(1, 0, 0, 0, 0, 0, 0, dry_run, None, None)
             start_offset = int(checkpoint["byte_offset"])
             start_line = int(checkpoint["line_number"])
+            with path.open("rb") as prefix_handle:
+                prefix_hasher.update(prefix_handle.read(start_offset))
         with path.open("rb") as handle:
             handle.seek(start_offset)
             line_number = start_line
@@ -136,9 +140,10 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                 if not raw_line:
                     break
                 line_number += 1
+                prefix_hasher.update(raw_line)
                 if not raw_line.strip():
                     if store is not None:
-                        store.set_checkpoint(str(path), handle.tell(), line_number, file_size, False)
+                        store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
                     continue
                 messages_seen += 1
                 try:
@@ -149,7 +154,7 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
                     failed_count += 1
                     if store is not None:
-                        store.set_checkpoint(str(path), handle.tell(), line_number, file_size, False)
+                        store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
                     continue
                 sessions.add((record.source, record.account, record.workspace, record.session_id))
                 if record.event_time is None and record.message_time is None:
@@ -159,16 +164,22 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                     continue
                 if store is None:
                     raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
-                is_new, is_duplicate = store.save_message(record)
                 record_hash = hashlib.sha256(json.dumps({"evidence_id": record.evidence_id, "record": item}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                if store.has_source_record(record.source_path, record.source, record.evidence_id, record_hash):
+                    store.archive_record(record, record_hash)
+                    duplicates += 1
+                    store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
+                    continue
+                is_new, is_duplicate = store.save_message(record)
                 store.archive_record(record, record_hash)
+                store.mark_source_record(record, record_hash)
                 if is_new:
                     messages_imported += 1
                 if is_duplicate:
                     duplicates += 1
-                store.set_checkpoint(str(path), handle.tell(), line_number, file_size, False)
+                store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
             if store is not None:
-                store.set_checkpoint(str(path), handle.tell(), line_number, file_size, True)
+                store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, True, prefix_hasher.hexdigest())
     finally:
         if store is not None:
             store.close()

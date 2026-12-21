@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -207,6 +208,92 @@ class EvidenceImportTests(unittest.TestCase):
             report = import_jsonl(input_path, root / "archive", root / "evidence.db")
             self.assertEqual(report.unknown_time_count, 1)
             self.assertIsNone(report.start_time)
+
+    def test_partial_archive_tail_is_truncated_before_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            row = {"session_id": "s", "message_id": "one", "content": "完整原文"}
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            archive = root / "archive"
+            archive.mkdir()
+            partial = {"session_id": "s", "message_id": "one", "content": "完整"}
+            source_hash = hashlib.sha256("messages".encode("utf-8")).hexdigest()[:20]
+            (archive / f"source-{source_hash}.jsonl").write_text(
+                json.dumps(partial, ensure_ascii=False)[:-2], encoding="utf-8"
+            )
+            database = root / "evidence.db"
+            import_jsonl(input_path, archive, database)
+            archive_files = list(archive.glob("*.jsonl"))
+            self.assertEqual(len(archive_files), 1)
+            records = [json.loads(line) for line in archive_files[0].read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["content"], "完整原文")
+
+    def test_rescan_does_not_create_old_versions_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "one", "content": "甲"},
+                {"session_id": "s", "message_id": "two", "content": "不变"},
+            ]
+            database = root / "evidence.db"
+            archive = root / "archive"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            rows[0]["content"] = "乙"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            rows[1]["content"] = "已修改"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                one = store.search("乙")[0]
+                self.assertEqual(store.count_versions(one.evidence_id), 2)
+
+    def test_same_path_can_be_imported_for_two_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            input_path.write_text(json.dumps({"session_id": "s", "message_id": "one", "content": "共享原文"}, ensure_ascii=False) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_jsonl(input_path, archive, database, source="alpha")
+            second = import_jsonl(input_path, archive, database, source="beta")
+            self.assertEqual(second.messages_seen, 1)
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(store.count_messages(), 2)
+            self.assertEqual(len(list(archive.glob("*.jsonl"))), 2)
+
+    def test_like_search_treats_percent_as_literal(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "one", "content": "折扣 50%"},
+                {"session_id": "s", "message_id": "two", "content": "折扣 500"},
+            ]
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("50%")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].content, "折扣 50%")
+
+    def test_normal_import_does_not_rescan_prefix_or_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [{"session_id": "s", "message_id": str(i), "content": f"记录 {i}"} for i in range(4)]
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            with patch("continuum.evidence.store._file_prefix_hash", wraps=lambda path, length: "") as prefix_hash:
+                with patch("continuum.evidence.store._archive_contains_hash") as archive_scan:
+                    import_jsonl(input_path, root / "archive", root / "evidence.db")
+            self.assertEqual(prefix_hash.call_count, 0)
+            self.assertEqual(archive_scan.call_count, 0)
 
 
 if __name__ == "__main__":

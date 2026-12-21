@@ -108,7 +108,17 @@ class EvidenceStore:
             CREATE TABLE IF NOT EXISTS archive_records (
                 record_hash TEXT PRIMARY KEY,
                 archive_path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'complete',
                 imported_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS source_records (
+                source_path TEXT NOT NULL,
+                source TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                record_hash TEXT NOT NULL,
+                imported_at TEXT NOT NULL,
+                PRIMARY KEY (source_path, source, evidence_id, record_hash)
             );
             CREATE TABLE IF NOT EXISTS import_checkpoints (
                 source_path TEXT PRIMARY KEY,
@@ -135,6 +145,7 @@ class EvidenceStore:
             ("message_versions", "message_time_timezone", "TEXT"),
             ("message_versions", "message_time_precision", "TEXT"),
             ("import_checkpoints", "prefix_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("archive_records", "status", "TEXT NOT NULL DEFAULT 'complete'"),
         ):
             self._add_column_if_missing(table, column, definition)
         db.commit()
@@ -149,7 +160,17 @@ class EvidenceStore:
             "SELECT * FROM import_checkpoints WHERE source_path = ?", (source_path,)
         ).fetchone()
 
-    def set_checkpoint(self, source_path: str, byte_offset: int, line_number: int, file_size: int, completed: bool) -> None:
+    def set_checkpoint(
+        self,
+        source_path: str,
+        byte_offset: int,
+        line_number: int,
+        file_size: int,
+        completed: bool,
+        prefix_hash: str | None = None,
+    ) -> None:
+        if prefix_hash is None:
+            prefix_hash = _file_prefix_hash(Path(source_path), byte_offset)
         self._db().execute(
             """
             INSERT INTO import_checkpoints
@@ -163,7 +184,28 @@ class EvidenceStore:
                 completed = excluded.completed,
                 updated_at = excluded.updated_at
             """,
-            (source_path, byte_offset, line_number, file_size, _file_prefix_hash(Path(source_path), byte_offset), int(completed), utc_now()),
+            (source_path, byte_offset, line_number, file_size, prefix_hash, int(completed), utc_now()),
+        )
+        self._db().commit()
+
+    def has_source_record(self, source_path: str, source: str, evidence_id: str, record_hash: str) -> bool:
+        row = self._db().execute(
+            """
+            SELECT 1 FROM source_records
+            WHERE source_path = ? AND source = ? AND evidence_id = ? AND record_hash = ?
+            """,
+            (source_path, source, evidence_id, record_hash),
+        ).fetchone()
+        return row is not None
+
+    def mark_source_record(self, record: MessageRecord, record_hash: str) -> None:
+        self._db().execute(
+            """
+            INSERT OR IGNORE INTO source_records
+                (source_path, source, evidence_id, record_hash, imported_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (record.source_path, record.source, record.evidence_id, record_hash, record.imported_at),
         )
         self._db().commit()
 
@@ -237,29 +279,45 @@ class EvidenceStore:
 
     def archive_record(self, record: MessageRecord, record_hash: str) -> bool:
         db = self._db()
-        if db.execute("SELECT 1 FROM archive_records WHERE record_hash = ?", (record_hash,)).fetchone() is not None:
+        existing = db.execute(
+            "SELECT status, archive_path FROM archive_records WHERE record_hash = ?",
+            (record_hash,),
+        ).fetchone()
+        if existing is not None and existing["status"] == "complete":
             return False
         archive_root = self.archive_dir.resolve()
         source_hash = hashlib.sha256(record.source.encode("utf-8")).hexdigest()[:20]
         path = (archive_root / f"source-{source_hash}.jsonl").resolve()
         if path.parent != archive_root:
             raise ValueError("归档路径必须位于 archive_dir 内")
-        if path.exists():
-            with path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        if json.loads(line).get("_archive_record_hash") == record_hash:
-                            db.execute("INSERT INTO archive_records (record_hash, archive_path, imported_at) VALUES (?, ?, ?)", (record_hash, str(path), record.imported_at))
-                            db.commit()
-                            return False
-                    except json.JSONDecodeError:
-                        continue
+
+        _truncate_partial_tail(path)
+        if existing is not None and existing["status"] == "pending":
+            if _archive_contains_hash(path, record_hash):
+                db.execute(
+                    "UPDATE archive_records SET status = 'complete', archive_path = ?, imported_at = ? WHERE record_hash = ?",
+                    (str(path), record.imported_at, record_hash),
+                )
+                db.commit()
+                return False
+        else:
+            db.execute(
+                """
+                INSERT INTO archive_records (record_hash, archive_path, status, imported_at)
+                VALUES (?, ?, 'pending', ?)
+                """,
+                (record_hash, str(path), record.imported_at),
+            )
+            db.commit()
         payload = dict(record.raw)
         payload["evidence_id"] = record.evidence_id
         payload["_archive_record_hash"] = record_hash
         with path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
-        db.execute("INSERT INTO archive_records (record_hash, archive_path, imported_at) VALUES (?, ?, ?)", (record_hash, str(path), record.imported_at))
+        db.execute(
+            "UPDATE archive_records SET status = 'complete', archive_path = ?, imported_at = ? WHERE record_hash = ?",
+            (str(path), record.imported_at, record_hash),
+        )
         db.commit()
         return True
 
@@ -293,8 +351,9 @@ class EvidenceStore:
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
-        like_conditions = ["message_versions.content LIKE ?"]
-        like_parameters: list[str] = [f"%{query}%"]
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_conditions = ["message_versions.content LIKE ? ESCAPE '\\'"]
+        like_parameters: list[str] = [f"%{escaped_query}%"]
         if source is not None:
             like_conditions.append("messages.source = ?")
             like_parameters.append(source)
@@ -340,3 +399,30 @@ def _file_prefix_hash(path: Path, length: int) -> str:
             digest.update(chunk)
             remaining -= len(chunk)
     return digest.hexdigest()
+
+
+def _truncate_partial_tail(path: Path) -> None:
+    """移除 JSONL 文件末尾没有换行结束的残缺记录。"""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("r+b") as handle:
+        handle.seek(-1, 2)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0)
+        data = handle.read()
+        boundary = data.rfind(b"\n")
+        handle.truncate(max(boundary + 1, 0))
+
+
+def _archive_contains_hash(path: Path, record_hash: str) -> bool:
+    if not path.exists():
+        return False
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                if json.loads(line).get("_archive_record_hash") == record_hash:
+                    return True
+            except json.JSONDecodeError:
+                continue
+    return False
