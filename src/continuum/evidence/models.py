@@ -23,6 +23,10 @@ class MessageRecord:
     event_time: str | None
     event_time_timezone: str | None
     event_time_precision: str | None
+    message_time_raw: str | None
+    message_time: str | None
+    message_time_timezone: str | None
+    message_time_precision: str | None
     source_path: str
     line_number: int
     imported_at: str
@@ -41,6 +45,8 @@ class ImportReport:
     unknown_time_count: int
     failed_count: int
     dry_run: bool
+    start_time: str | None
+    end_time: str | None
 
 
 @dataclass(frozen=True)

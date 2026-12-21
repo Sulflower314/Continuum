@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from continuum.evidence import EvidenceStore, import_jsonl
@@ -71,6 +72,8 @@ class EvidenceImportTests(unittest.TestCase):
             self.assertEqual(first.unknown_time_count, 1)
             self.assertEqual(first.messages_imported, 3)
             self.assertEqual(first.duplicates, 1)
+            self.assertEqual(first.start_time, "2026-01-02T02:00:00+00:00")
+            self.assertEqual(first.end_time, "2026-01-02T02:00:00+00:00")
             with EvidenceStore(database, archive) as store:
                 self.assertEqual(store.count_messages(), 2)
                 result = store.search("审核")
@@ -105,6 +108,105 @@ class EvidenceImportTests(unittest.TestCase):
             with EvidenceStore(database, archive) as store:
                 result = store.search("消息", start_time="2026-01-01T00:00:00+00:00")
                 self.assertEqual([item.content for item in result], ["新消息"])
+
+    def test_archive_failure_does_not_advance_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "one", "content": "第一条"},
+                {"session_id": "s", "message_id": "two", "content": "第二条"},
+            ]
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            with patch.object(EvidenceStore, "archive_record", side_effect=OSError("模拟归档失败")):
+                with self.assertRaises(OSError):
+                    import_jsonl(input_path, archive, database)
+            report = import_jsonl(input_path, archive, database)
+            self.assertEqual(report.messages_imported, 1)
+            archive_files = list(archive.glob("*.jsonl"))
+            self.assertEqual(len(archive_files), 1)
+            self.assertEqual(len(archive_files[0].read_text(encoding="utf-8").splitlines()), 2)
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(store.count_messages(), 2)
+
+    def test_equal_length_edit_restarts_after_prefix_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            row = {"session_id": "s", "message_id": "one", "content": "旧消息"}
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_jsonl(input_path, archive, database)
+            row["content"] = "新消息"
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            report = import_jsonl(input_path, archive, database)
+            self.assertEqual(report.messages_seen, 1)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("新消息")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(store.count_versions(result[0].evidence_id), 2)
+
+    def test_source_archive_isolated_and_search_can_filter_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            database = root / "evidence.db"
+            archive = root / "archive"
+            for source, content in (("alpha", "证据"), ("beta", "原始证据记录")):
+                path = root / f"{source}.jsonl"
+                row = {
+                    "source": source,
+                    "session_id": "s",
+                    "message_id": "same",
+                    "content": content,
+                }
+                path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+                import_jsonl(path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(len(store.search("证据")), 2)
+                self.assertEqual(len(store.search("证据", source="alpha")), 1)
+            self.assertEqual(len(list(archive.glob("*.jsonl"))), 2)
+
+    def test_separate_message_time_and_timezone(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            row = {
+                "session_id": "s",
+                "message_id": "one",
+                "content": "带有两个时间",
+                "event_time": "2026-01-02T10:00:00",
+                "event_time_timezone": "+08:00",
+                "message_time": "2026-01-01T10:00:00",
+                "message_time_timezone": "+00:00",
+            }
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            report = import_jsonl(input_path, archive, database)
+            self.assertEqual(report.start_time, "2026-01-01T10:00:00+00:00")
+            self.assertEqual(report.end_time, "2026-01-02T02:00:00+00:00")
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(
+                    len(store.search("两个时间", start_time="2026-01-02T01:00:00+00:00")),
+                    1,
+                )
+                self.assertEqual(
+                    len(store.search("两个时间", start_time="2026-01-01T09:00:00+00:00", time_kind="message")),
+                    1,
+                )
+
+    def test_unparseable_time_is_counted_as_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            row = {"session_id": "s", "message_id": "one", "content": "未知时间", "event_time": "bad-time"}
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            report = import_jsonl(input_path, root / "archive", root / "evidence.db")
+            self.assertEqual(report.unknown_time_count, 1)
+            self.assertIsNone(report.start_time)
 
 
 if __name__ == "__main__":
