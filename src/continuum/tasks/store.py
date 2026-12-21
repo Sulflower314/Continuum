@@ -179,6 +179,7 @@ class TaskStore:
                 actor TEXT NOT NULL,
                 recorded_at TEXT NOT NULL,
                 reason TEXT,
+                verification TEXT,
                 evidence_refs_json TEXT NOT NULL,
                 UNIQUE (task_id, revision),
                 FOREIGN KEY (task_id) REFERENCES tasks(task_id)
@@ -226,8 +227,29 @@ class TaskStore:
         db = self._db()
         try:
             self._begin_write(db)
-            if db.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
-                raise DuplicateTaskError(f"任务 {task_id} 已存在")
+            existing_row = db.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if existing_row is not None:
+                existing = _task_from_row(existing_row)
+                creation = db.execute(
+                    "SELECT actor, evidence_refs_json FROM task_events "
+                    "WHERE task_id = ? AND revision = 1",
+                    (task_id,),
+                ).fetchone()
+                same_request = (
+                    creation is not None
+                    and existing.project_id == project_id
+                    and existing.goal == goal
+                    and existing.next_action == task.next_action
+                    and existing.owner == task.owner
+                    and creation["actor"] == actor
+                    and tuple(json.loads(creation["evidence_refs_json"])) == refs
+                )
+                if same_request:
+                    db.commit()
+                    return existing
+                raise DuplicateTaskError(f"任务 {task_id} 已存在且创建参数冲突")
             db.execute(
                 """
                 INSERT INTO tasks (
@@ -302,10 +324,10 @@ class TaskStore:
         actor = _required_text(actor, "actor")
         refs = _validate_evidence_refs(evidence_refs)
         changes = {"goal": goal, "next_action": next_action, "blocker": blocker, "owner": owner}
-        if all(value is _UNSET for value in changes.values()):
-            raise ValidationError("至少提供一个要更新的字段")
         if reason is not None:
             reason = _optional_text(reason, "reason")
+        if all(value is _UNSET for value in changes.values()) and not reason and not refs:
+            raise ValidationError("至少提供一个要更新的字段，或记录理由和证据")
         db = self._db()
         try:
             self._begin_write(db)
@@ -320,10 +342,16 @@ class TaskStore:
                         if field == "goal"
                         else _optional_text(value, field)
                     )
-            if all(values[field] == getattr(current, field) for field in changes if changes[field] is not _UNSET):
-                raise ValidationError("更新内容没有变化")
+            fields_changed = any(
+                values[field] != getattr(current, field)
+                for field in changes
+                if changes[field] is not _UNSET
+            )
+            if not fields_changed and not reason and not refs:
+                raise ValidationError("更新内容没有变化，也没有记录理由或证据")
             updated = _task_from_values(values, revision=current.revision + 1, updated_at=utc_now())
-            self._save_revision(db, current, updated, "updated", actor, reason, refs)
+            event_type = "updated" if fields_changed else "noted"
+            self._save_revision(db, current, updated, event_type, actor, reason, None, refs)
             db.commit()
             return updated
         except Exception:
@@ -338,6 +366,8 @@ class TaskStore:
         expected_revision: int,
         actor: str,
         reason: str | None = None,
+        verification: str | None = None,
+        user_confirmed: bool = False,
         next_action: str | None | object = _UNSET,
         evidence_refs: Iterable[str] = (),
     ) -> Task:
@@ -345,6 +375,7 @@ class TaskStore:
         target = _status_value(to_status)
         refs = _validate_evidence_refs(evidence_refs)
         reason = _optional_text(reason, "reason")
+        verification = _optional_text(verification, "verification")
         db = self._db()
         try:
             self._begin_write(db)
@@ -357,16 +388,29 @@ class TaskStore:
                 TaskStatus.BLOCKED.value,
                 TaskStatus.NEEDS_USER.value,
                 TaskStatus.CANCELLED.value,
-                TaskStatus.COMPLETED.value,
             } and not reason:
                 raise ValidationError(f"转换为 {target} 时必须填写 reason")
+            if target == TaskStatus.COMPLETED.value:
+                if not verification and not user_confirmed:
+                    raise ValidationError("完成任务时必须填写 verification 或 user_confirmed")
+                if reason is None:
+                    reason = verification or "user_confirmed"
             values = current.to_dict()
             values["status"] = target
             values["blocker"] = reason if target == TaskStatus.BLOCKED.value else None
             if next_action is not _UNSET:
                 values["next_action"] = _optional_text(next_action, "next_action")
             updated = _task_from_values(values, revision=current.revision + 1, updated_at=utc_now())
-            self._save_revision(db, current, updated, "transitioned", actor, reason, refs)
+            self._save_revision(
+                db,
+                current,
+                updated,
+                "transitioned",
+                actor,
+                reason,
+                verification,
+                refs,
+            )
             db.commit()
             return updated
         except Exception:
@@ -395,7 +439,7 @@ class TaskStore:
             values["status"] = TaskStatus.TODO.value
             values["blocker"] = None
             updated = _task_from_values(values, revision=current.revision + 1, updated_at=utc_now())
-            self._save_revision(db, current, updated, "reopened", actor, reason, refs)
+            self._save_revision(db, current, updated, "reopened", actor, reason, None, refs)
             db.commit()
             return updated
         except Exception:
@@ -428,9 +472,16 @@ class TaskStore:
                 "SELECT * FROM task_events WHERE task_id = ? ORDER BY revision DESC LIMIT ?",
                 (task_id, recent_limit + 1),
             ).fetchall()
+            decision_rows = db.execute(
+                "SELECT * FROM task_events WHERE task_id = ? "
+                "AND (reason IS NOT NULL OR evidence_refs_json != '[]') "
+                "ORDER BY revision",
+                (task_id,),
+            ).fetchall()
             has_more = len(event_rows) > recent_limit
             events = tuple(_event_from_row(item) for item in reversed(event_rows[:recent_limit]))
-            return Handoff(SCHEMA_VERSION, task, events, has_more)
+            decisions = tuple(_event_from_row(item) for item in decision_rows)
+            return Handoff(SCHEMA_VERSION, task, events, decisions, has_more)
         finally:
             db.rollback()
 
@@ -461,6 +512,7 @@ class TaskStore:
         event_type: str,
         actor: str,
         reason: str | None,
+        verification: str | None,
         evidence_refs: tuple[str, ...],
     ) -> None:
         cursor = db.execute(
@@ -483,7 +535,17 @@ class TaskStore:
         )
         if cursor.rowcount != 1:
             raise RevisionConflictError(current.task_id, current.revision, updated.revision)
-        self._insert_event(db, updated, current.to_dict(), event_type, actor, updated.updated_at, evidence_refs, reason)
+        self._insert_event(
+            db,
+            updated,
+            current.to_dict(),
+            event_type,
+            actor,
+            updated.updated_at,
+            evidence_refs,
+            reason,
+            verification,
+        )
 
     def _insert_event(
         self,
@@ -495,14 +557,15 @@ class TaskStore:
         recorded_at: str,
         evidence_refs: tuple[str, ...],
         reason: str | None = None,
+        verification: str | None = None,
     ) -> None:
         after = task.to_dict()
         db.execute(
             """
             INSERT INTO task_events (
                 event_id, task_id, revision, event_type, before_json, after_json,
-                actor, recorded_at, reason, evidence_refs_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                actor, recorded_at, reason, verification, evidence_refs_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uuid.uuid4().hex,
@@ -514,6 +577,7 @@ class TaskStore:
                 actor,
                 recorded_at,
                 reason,
+                verification,
                 json.dumps(list(evidence_refs), ensure_ascii=False),
             ),
         )
@@ -595,5 +659,6 @@ def _event_from_row(row: sqlite3.Row) -> TaskEvent:
         actor=row["actor"],
         recorded_at=row["recorded_at"],
         reason=row["reason"],
+        verification=row["verification"],
         evidence_refs=tuple(json.loads(row["evidence_refs_json"])),
     )

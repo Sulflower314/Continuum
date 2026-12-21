@@ -61,6 +61,7 @@ class TaskEvent:
     actor: str
     recorded_at: str
     reason: str | None
+    verification: str | None
     evidence_refs: tuple[str, ...]
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +75,7 @@ class TaskEvent:
             "actor": self.actor,
             "recorded_at": self.recorded_at,
             "reason": self.reason,
+            "verification": self.verification,
             "evidence_refs": list(self.evidence_refs),
         }
 
@@ -85,6 +87,7 @@ class Handoff:
     schema_version: int
     task: Task
     events: tuple[TaskEvent, ...]
+    decisions: tuple[TaskEvent, ...]
     has_more_events: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,5 +95,6 @@ class Handoff:
             "schema_version": self.schema_version,
             "task": self.task.to_dict(),
             "events": [event.to_dict() for event in self.events],
+            "decisions": [event.to_dict() for event in self.decisions],
             "has_more_events": self.has_more_events,
         }

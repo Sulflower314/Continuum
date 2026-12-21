@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from continuum.tasks import (
+    DuplicateTaskError,
     InvalidStatusTransitionError,
     RevisionConflictError,
     TaskNotFoundError,
@@ -41,6 +42,30 @@ class TaskStateTests(unittest.TestCase):
             with TaskStore(root / "tasks.db") as reopened:
                 self.assertEqual(reopened.get_task("task-1"), task)
                 self.assertEqual(len(reopened.list_events("task-1")), 1)
+
+    def test_create_retry_is_idempotent_and_conflicts_on_different_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            with self.open_store(Path(temp)) as store:
+                first = store.create_task(
+                    "task-1",
+                    "p",
+                    "目标",
+                    actor="user",
+                    next_action="开始",
+                    evidence_refs=["ev-1"],
+                )
+                retry = store.create_task(
+                    "task-1",
+                    "p",
+                    "目标",
+                    actor="user",
+                    next_action="开始",
+                    evidence_refs=["ev-1"],
+                )
+                self.assertEqual(retry, first)
+                self.assertEqual(len(store.list_events("task-1")), 1)
+                with self.assertRaises(DuplicateTaskError):
+                    store.create_task("task-1", "p", "另一个目标", actor="user")
 
     def test_revision_conflict_does_not_change_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -89,7 +114,8 @@ class TaskStateTests(unittest.TestCase):
                     "completed",
                     expected_revision=3,
                     actor="user",
-                    reason="已完成并验证",
+                    reason="已完成",
+                    verification="测试通过",
                 )
                 with self.assertRaises(InvalidStatusTransitionError):
                     store.transition_task(
@@ -105,6 +131,48 @@ class TaskStateTests(unittest.TestCase):
                     reason="新增后续工作",
                 )
                 self.assertEqual((task.status, task.revision), ("todo", 5))
+
+    def test_note_records_decision_without_changing_task_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            with self.open_store(Path(temp)) as store:
+                original = store.create_task("task-1", "p", "目标", actor="user")
+                noted = store.update_task(
+                    "task-1",
+                    expected_revision=original.revision,
+                    actor="codex",
+                    reason="决定先补充测试",
+                    evidence_refs=["ev-2"],
+                )
+                self.assertEqual(noted.goal, original.goal)
+                self.assertEqual(noted.revision, 2)
+                event = store.list_events("task-1")[1]
+                self.assertEqual(event.event_type, "noted")
+                self.assertEqual(event.reason, "决定先补充测试")
+                handoff = store.get_handoff("task-1", recent_limit=1)
+                self.assertEqual([item.revision for item in handoff.decisions], [2])
+
+    def test_completed_requires_verification_or_user_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            with self.open_store(Path(temp)) as store:
+                store.create_task("task-1", "p", "目标", actor="user")
+                store.transition_task("task-1", "in_progress", expected_revision=1, actor="codex")
+                with self.assertRaises(ValidationError):
+                    store.transition_task(
+                        "task-1",
+                        "completed",
+                        expected_revision=2,
+                        actor="codex",
+                        reason="未做验证",
+                    )
+                task = store.transition_task(
+                    "task-1",
+                    "completed",
+                    expected_revision=2,
+                    actor="user",
+                    user_confirmed=True,
+                )
+                self.assertEqual(task.status, "completed")
+                self.assertTrue(store.list_events("task-1")[-1].reason)
 
     def test_handoff_is_bounded_and_contains_consistent_revision(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

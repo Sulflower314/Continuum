@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--db",
         type=Path,
         default=_default_task_database(),
-        help="任务数据库路径。默认读取 CONTINUUM_TASK_DB，未设置时使用 tasks.db。",
+        help="任务数据库路径。默认读取 CONTINUUM_TASK_DB，其次是 CONTINUUM_DATA_DIR/tasks.db，最后使用用户目录下的 .continuum/tasks.db。",
     )
     task.add_argument("--json", action="store_true", help="以 JSON 输出结果。")
     task_commands = task.add_subparsers(dest="task_command", required=True)
@@ -79,6 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     transition.add_argument("--expected-revision", type=int, required=True)
     transition.add_argument("--actor", required=True)
     transition.add_argument("--reason")
+    transition.add_argument("--verification")
+    transition.add_argument("--user-confirmed", action="store_true")
     transition.add_argument("--next-action")
     transition.add_argument("--evidence-ref", action="append", default=[])
 
@@ -106,7 +108,7 @@ def _default_task_database() -> Path:
     data_dir = os.environ.get("CONTINUUM_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "tasks.db"
-    return Path("tasks.db")
+    return Path.home() / ".continuum" / "tasks.db"
 
 
 def _run_task_command(arguments: argparse.Namespace) -> int:
@@ -160,6 +162,8 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     expected_revision=arguments.expected_revision,
                     actor=arguments.actor,
                     reason=arguments.reason,
+                    verification=arguments.verification,
+                    user_confirmed=arguments.user_confirmed,
                     evidence_refs=arguments.evidence_ref,
                     **update_values,
                 ).to_dict()

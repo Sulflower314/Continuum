@@ -21,7 +21,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python -m unittest discover -s tests -v
 ```
 
-任务库可以直接通过 Python API 或 CLI 使用。CLI 会输出 JSON，任务数据库默认使用 `CONTINUUM_TASK_DB`，其次使用 `CONTINUUM_DATA_DIR/tasks.db`，最后使用当前目录下的 `tasks.db`。
+任务库可以直接通过 Python API 或 CLI 使用。CLI 会输出 JSON，任务数据库默认使用 `CONTINUUM_TASK_DB`，其次使用 `CONTINUUM_DATA_DIR/tasks.db`，最后使用用户目录下的 `.continuum/tasks.db`。
 
 ```powershell
 ctm task --db .\tasks.db create task-1 --project-id demo --goal "完成任务状态库" --actor user
