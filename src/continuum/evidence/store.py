@@ -117,8 +117,9 @@ class EvidenceStore:
                 source TEXT NOT NULL,
                 evidence_id TEXT NOT NULL,
                 record_hash TEXT NOT NULL,
+                line_number INTEGER NOT NULL,
                 imported_at TEXT NOT NULL,
-                PRIMARY KEY (source_path, source, evidence_id, record_hash)
+                PRIMARY KEY (source_path, source, evidence_id, line_number, record_hash)
             );
             CREATE TABLE IF NOT EXISTS import_checkpoints (
                 source_path TEXT PRIMARY KEY,
@@ -146,14 +147,46 @@ class EvidenceStore:
             ("message_versions", "message_time_precision", "TEXT"),
             ("import_checkpoints", "prefix_hash", "TEXT NOT NULL DEFAULT ''"),
             ("archive_records", "status", "TEXT NOT NULL DEFAULT 'complete'"),
+            ("source_records", "line_number", "INTEGER NOT NULL DEFAULT 0"),
         ):
             self._add_column_if_missing(table, column, definition)
+        self._migrate_source_records_if_needed()
         db.commit()
 
     def _add_column_if_missing(self, table: str, column: str, definition: str) -> None:
         columns = {row[1] for row in self._db().execute(f"PRAGMA table_info({table})").fetchall()}
         if column not in columns:
             self._db().execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _migrate_source_records_if_needed(self) -> None:
+        rows = self._db().execute("PRAGMA table_info(source_records)").fetchall()
+        line_number_is_primary = any(row[1] == "line_number" and row[5] > 0 for row in rows)
+        if line_number_is_primary:
+            return
+        self._db().execute("ALTER TABLE source_records RENAME TO source_records_legacy")
+        self._db().execute(
+            """
+            CREATE TABLE source_records (
+                source_path TEXT NOT NULL,
+                source TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                record_hash TEXT NOT NULL,
+                line_number INTEGER NOT NULL,
+                imported_at TEXT NOT NULL,
+                PRIMARY KEY (source_path, source, evidence_id, line_number, record_hash)
+            )
+            """
+        )
+        self._db().execute(
+            """
+            INSERT INTO source_records
+                (source_path, source, evidence_id, record_hash, line_number, imported_at)
+            SELECT source_path, source, evidence_id, record_hash,
+                   COALESCE(line_number, 0), imported_at
+            FROM source_records_legacy
+            """
+        )
+        self._db().execute("DROP TABLE source_records_legacy")
 
     def get_checkpoint(self, source_path: str) -> sqlite3.Row | None:
         return self._db().execute(
@@ -188,13 +221,13 @@ class EvidenceStore:
         )
         self._db().commit()
 
-    def has_source_record(self, source_path: str, source: str, evidence_id: str, record_hash: str) -> bool:
+    def has_source_record(self, record: MessageRecord, record_hash: str) -> bool:
         row = self._db().execute(
             """
             SELECT 1 FROM source_records
-            WHERE source_path = ? AND source = ? AND evidence_id = ? AND record_hash = ?
+            WHERE source_path = ? AND source = ? AND evidence_id = ? AND line_number = ? AND record_hash = ?
             """,
-            (source_path, source, evidence_id, record_hash),
+            (record.source_path, record.source, record.evidence_id, record.line_number, record_hash),
         ).fetchone()
         return row is not None
 
@@ -202,14 +235,14 @@ class EvidenceStore:
         self._db().execute(
             """
             INSERT OR IGNORE INTO source_records
-                (source_path, source, evidence_id, record_hash, imported_at)
-            VALUES (?, ?, ?, ?, ?)
+                (source_path, source, evidence_id, record_hash, line_number, imported_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (record.source_path, record.source, record.evidence_id, record_hash, record.imported_at),
+            (record.source_path, record.source, record.evidence_id, record_hash, record.line_number, record.imported_at),
         )
         self._db().commit()
 
-    def save_message(self, record: MessageRecord) -> tuple[bool, bool]:
+    def save_message(self, record: MessageRecord, *, force_version: bool = False) -> tuple[bool, bool]:
         db = self._db()
         existing = db.execute("SELECT * FROM messages WHERE evidence_id = ?", (record.evidence_id,)).fetchone()
         if existing is None:
@@ -241,7 +274,22 @@ class EvidenceStore:
             )
             db.commit()
             return True, False
-        if existing["content_hash"] == record.content_hash:
+        same_location_and_metadata = (
+            existing["source_path"] == record.source_path
+            and existing["line_number"] == record.line_number
+            and existing["role"] == record.role
+            and existing["event_time_raw"] == record.event_time_raw
+            and existing["event_time"] == record.event_time
+            and existing["event_time_timezone"] == record.event_time_timezone
+            and existing["event_time_precision"] == record.event_time_precision
+            and existing["message_time_raw"] == record.message_time_raw
+            and existing["message_time"] == record.message_time
+            and existing["message_time_timezone"] == record.message_time_timezone
+            and existing["message_time_precision"] == record.message_time_precision
+        )
+        if existing["content_hash"] == record.content_hash and (
+            not force_version or same_location_and_metadata
+        ):
             return False, True
         version = int(existing["current_version"]) + 1
         self._insert_version(record, version)

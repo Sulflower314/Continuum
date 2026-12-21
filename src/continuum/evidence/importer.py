@@ -91,7 +91,7 @@ def _make_record(item: dict[str, Any], source_path: Path, source: str, line_numb
         message_time=message_time,
         message_time_timezone=message_timezone,
         message_time_precision=message_precision,
-        source_path=str(source_path),
+        source_path=str(source_path.resolve()),
         line_number=line_number,
         imported_at=imported_at,
         raw=dict(item),
@@ -165,12 +165,12 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                 if store is None:
                     raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
                 record_hash = hashlib.sha256(json.dumps({"evidence_id": record.evidence_id, "record": item}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-                if store.has_source_record(record.source_path, record.source, record.evidence_id, record_hash):
+                if store.has_source_record(record, record_hash):
                     store.archive_record(record, record_hash)
                     duplicates += 1
                     store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
                     continue
-                is_new, is_duplicate = store.save_message(record)
+                is_new, is_duplicate = store.save_message(record, force_version=True)
                 store.archive_record(record, record_hash)
                 store.mark_source_record(record, record_hash)
                 if is_new:

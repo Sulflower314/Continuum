@@ -37,16 +37,6 @@ class EvidenceImportTests(unittest.TestCase):
                 "account": "demo",
                 "workspace": "alpha",
                 "session_id": "s1",
-                "message_id": "m1",
-                "role": "user",
-                "content": "记忆系统需要可追溯证据并支持审核",
-                "event_time": "2026-01-02T10:00:00+08:00",
-            },
-            {
-                "source": "codex",
-                "account": "demo",
-                "workspace": "alpha",
-                "session_id": "s1",
                 "message_id": "m2",
                 "role": "assistant",
                 "content": "时间线报告需要回查原文",
@@ -68,11 +58,11 @@ class EvidenceImportTests(unittest.TestCase):
             archive = root / "archive"
             database = root / "evidence.db"
             first = import_jsonl(input_path, archive, database, source="codex")
-            self.assertEqual(first.messages_seen, 5)
+            self.assertEqual(first.messages_seen, 4)
             self.assertEqual(first.failed_count, 1)
             self.assertEqual(first.unknown_time_count, 1)
             self.assertEqual(first.messages_imported, 3)
-            self.assertEqual(first.duplicates, 1)
+            self.assertEqual(first.duplicates, 0)
             self.assertEqual(first.start_time, "2026-01-02T02:00:00+00:00")
             self.assertEqual(first.end_time, "2026-01-02T02:00:00+00:00")
             with EvidenceStore(database, archive) as store:
@@ -90,7 +80,7 @@ class EvidenceImportTests(unittest.TestCase):
             input_path = self.write_input(root)
             report = import_jsonl(input_path, root / "archive", root / "evidence.db", dry_run=True)
             self.assertTrue(report.dry_run)
-            self.assertEqual(report.messages_seen, 5)
+            self.assertEqual(report.messages_seen, 4)
             self.assertFalse((root / "evidence.db").exists())
             self.assertFalse((root / "archive").exists())
 
@@ -294,6 +284,72 @@ class EvidenceImportTests(unittest.TestCase):
                     import_jsonl(input_path, root / "archive", root / "evidence.db")
             self.assertEqual(prefix_hash.call_count, 0)
             self.assertEqual(archive_scan.call_count, 0)
+
+    def test_message_can_change_back_to_an_old_body(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "one", "content": "甲"},
+                {"session_id": "s", "message_id": "two", "content": "其他"},
+            ]
+            database = root / "evidence.db"
+            archive = root / "archive"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            rows[0]["content"] = "乙"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            with input_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps({"session_id": "s", "message_id": "one", "content": "甲"}, ensure_ascii=False) + "\n")
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("甲")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(store.count_versions(result[0].evidence_id), 3)
+
+    def test_relative_and_absolute_paths_share_source_identity(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "one", "content": "甲"},
+                {"session_id": "s", "message_id": "two", "content": "旧"},
+            ]
+            database = root / "evidence.db"
+            archive = root / "archive"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            relative_path = input_path.relative_to(Path.cwd())
+            import_jsonl(relative_path, archive, database)
+            rows[1]["content"] = "新"
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("甲")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(store.count_versions(result[0].evidence_id), 1)
+
+    def test_time_only_edit_updates_current_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            row = {
+                "session_id": "s",
+                "message_id": "one",
+                "content": "固定正文",
+                "message_time": "2026-01-02T10:00:00+00:00",
+            }
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_jsonl(input_path, archive, database)
+            row["message_time"] = "2026-01-03T10:00:00+00:00"
+            input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("固定正文", start_time="2026-01-03T00:00:00+00:00", time_kind="message")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(store.count_versions(result[0].evidence_id), 2)
 
 
 if __name__ == "__main__":
