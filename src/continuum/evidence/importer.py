@@ -10,7 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .models import ImportReport, MessageRecord
-from .store import EvidenceStore, _file_prefix_hash, utc_now
+from .store import EvidenceStore, _file_prefix_hasher, utc_now
 
 
 def _resolve_timezone(value: Any) -> timezone | ZoneInfo | None:
@@ -98,11 +98,6 @@ def _make_record(item: dict[str, Any], source_path: Path, source: str, line_numb
     )
 
 
-def _checkpoint_is_valid(path: Path, checkpoint: Any, file_size: int) -> bool:
-    offset = int(checkpoint["byte_offset"])
-    return 0 <= offset <= file_size and bool(checkpoint["prefix_hash"]) and _file_prefix_hash(path, offset) == checkpoint["prefix_hash"]
-
-
 def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path | str, *, dry_run: bool = False, source: str | None = None) -> ImportReport:
     """导入一个 UTF-8 JSONL 文件并返回统计报告。"""
     path = Path(input_path)
@@ -125,13 +120,20 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
         start_offset = 0
         start_line = 0
         prefix_hasher = hashlib.sha256()
-        if checkpoint is not None and _checkpoint_is_valid(path, checkpoint, file_size):
-            if checkpoint["completed"] and checkpoint["file_size"] == file_size:
-                return ImportReport(1, 0, 0, 0, 0, 0, 0, dry_run, None, None)
-            start_offset = int(checkpoint["byte_offset"])
-            start_line = int(checkpoint["line_number"])
-            with path.open("rb") as prefix_handle:
-                prefix_hasher.update(prefix_handle.read(start_offset))
+        if checkpoint is not None and store is not None:
+            offset = int(checkpoint["byte_offset"])
+            valid = 0 <= offset <= file_size and bool(checkpoint["prefix_hash"])
+            if valid:
+                prefix_hasher = _file_prefix_hasher(path, offset)
+                valid = prefix_hasher.hexdigest() == checkpoint["prefix_hash"]
+            if valid:
+                if checkpoint["completed"] and offset == file_size:
+                    return ImportReport(1, 0, 0, 0, 0, 0, 0, dry_run, None, None)
+                start_offset = offset
+                start_line = int(checkpoint["line_number"])
+            else:
+                prefix_hasher = hashlib.sha256()
+                store.start_rescan(checkpoint_key, file_size)
         with path.open("rb") as handle:
             handle.seek(start_offset)
             line_number = start_line
@@ -165,21 +167,29 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                 if store is None:
                     raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
                 record_hash = hashlib.sha256(json.dumps({"evidence_id": record.evidence_id, "record": item}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-                if store.has_source_record(record, record_hash):
-                    store.archive_record(record, record_hash)
-                    duplicates += 1
-                    store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
-                    continue
-                is_new, is_duplicate = store.save_message(record, force_version=True)
+                position, replay = store.match_source_record(checkpoint_key, record.evidence_id, record_hash)
+                is_new, is_duplicate = (False, True) if replay else store.save_message(record)
                 store.archive_record(record, record_hash)
-                store.mark_source_record(record, record_hash)
+                store.mark_source_record(
+                    checkpoint_key, record, record_hash, position, handle.tell() - len(raw_line), replay,
+                )
                 if is_new:
                     messages_imported += 1
                 if is_duplicate:
                     duplicates += 1
                 store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, False, prefix_hasher.hexdigest())
             if store is not None:
-                store.set_checkpoint(checkpoint_key, handle.tell(), line_number, file_size, True, prefix_hasher.hexdigest())
+                end_offset = handle.tell()
+                for last in store.shortened_sequences(checkpoint_key):
+                    handle.seek(last["byte_offset"])
+                    item = json.loads(handle.readline().decode("utf-8"))
+                    record = _make_record(item, path, source_name, last["line_number"], imported_at)
+                    if store.save_message(record)[0]:
+                        messages_imported += 1
+                        if last["line_number"] > start_line:
+                            duplicates -= 1
+                store.finish_rescan(checkpoint_key)
+                store.set_checkpoint(checkpoint_key, end_offset, line_number, file_size, True, prefix_hasher.hexdigest())
     finally:
         if store is not None:
             store.close()

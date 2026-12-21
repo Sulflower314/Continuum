@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from continuum.evidence import EvidenceStore, import_jsonl
+from continuum.evidence import EvidenceStore, ImportReport, import_jsonl
 
 
 class EvidenceImportTests(unittest.TestCase):
@@ -279,7 +279,7 @@ class EvidenceImportTests(unittest.TestCase):
             input_path = root / "messages.jsonl"
             rows = [{"session_id": "s", "message_id": str(i), "content": f"记录 {i}"} for i in range(4)]
             input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
-            with patch("continuum.evidence.store._file_prefix_hash", wraps=lambda path, length: "") as prefix_hash:
+            with patch("continuum.evidence.importer._file_prefix_hasher") as prefix_hash:
                 with patch("continuum.evidence.store._archive_contains_hash") as archive_scan:
                     import_jsonl(input_path, root / "archive", root / "evidence.db")
             self.assertEqual(prefix_hash.call_count, 0)
@@ -350,6 +350,137 @@ class EvidenceImportTests(unittest.TestCase):
                 result = store.search("固定正文", start_time="2026-01-03T00:00:00+00:00", time_kind="message")
                 self.assertEqual(len(result), 1)
                 self.assertEqual(store.count_versions(result[0].evidence_id), 2)
+
+
+class SourceHistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = root / "messages.jsonl"
+        self.archive = root / "archive"
+        self.database = root / "evidence.db"
+
+    def write_rows(self, *rows: tuple[str, str]) -> None:
+        with self.path.open("w", encoding="utf-8", newline="\n") as handle:
+            for message_id, content in rows:
+                row = {"session_id": "s", "message_id": message_id, "content": content}
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def run_import(self) -> ImportReport:
+        return import_jsonl(self.path, self.archive, self.database)
+
+    def assert_history(self, *expected: str) -> None:
+        with EvidenceStore(self.database, self.archive) as store:
+            result = store.search(expected[-1])
+            self.assertEqual([item.content for item in result], [expected[-1]])
+            rows = store.connection.execute(
+                "SELECT content FROM message_versions WHERE evidence_id = ? ORDER BY version",
+                (result[0].evidence_id,),
+            )
+            self.assertEqual([row["content"] for row in rows], list(expected))
+
+    def test_same_line_edit_can_revert_to_previous_text(self) -> None:
+        for text in ("甲", "乙", "甲"):
+            self.write_rows(("m", text))
+            report = self.run_import()
+            self.assertEqual((report.messages_imported, report.duplicates), (1, 0))
+        self.assert_history("甲", "乙", "甲")
+        self.assertEqual(self.run_import().messages_seen, 0)
+
+    def test_moving_history_does_not_replay_it_or_block_later_revert(self) -> None:
+        history = [("m", "甲"), ("m", "乙")]
+        self.write_rows(*history)
+        self.run_import()
+        self.write_rows(("other", "插入"), *history)
+        moved = self.run_import()
+        self.assertEqual((moved.messages_imported, moved.duplicates), (1, 2))
+        self.assert_history("甲", "乙")
+        with EvidenceStore(self.database, self.archive) as store:
+            location = store.connection.execute("SELECT line_number FROM messages WHERE message_id = 'm'")
+            self.assertEqual(location.fetchone()[0], 3)
+        self.write_rows(("other", "插入"), *history, ("m", "甲"))
+        appended = self.run_import()
+        self.assertEqual((appended.messages_seen, appended.messages_imported), (1, 1))
+        self.assert_history("甲", "乙", "甲")
+
+    def test_append_reads_the_prefix_once_and_only_imports_the_suffix(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "乙"))
+        self.run_import()
+        size = self.path.stat().st_size
+        self.write_rows(("m", "甲"), ("m", "乙"), ("m", "乙"), ("m", "甲"))
+        reads = []
+        original_open = Path.open
+
+        def track_input(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            if path == self.path and args == ("rb",):
+                read = handle.read
+
+                def read_input(length=-1):
+                    data = read(length)
+                    reads.append(len(data))
+                    return data
+
+                handle.read = read_input
+            return handle
+
+        with patch.object(Path, "open", track_input):
+            report = self.run_import()
+        self.assertEqual(sum(reads), size)
+        self.assertEqual((report.messages_seen, report.messages_imported, report.duplicates), (2, 1, 1))
+        self.assert_history("甲", "乙", "甲")
+
+    def test_adjacent_duplicates_collapse_even_when_history_moves(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "甲"), ("m", "乙"), ("m", "乙"))
+        first = self.run_import()
+        self.assertEqual((first.messages_imported, first.duplicates), (2, 2))
+        self.write_rows(("m", "甲"), ("other", "插入"), ("m", "乙"))
+        self.assertEqual(self.run_import().messages_imported, 1)
+        self.assert_history("甲", "乙")
+
+    def test_replacing_final_version_with_first_does_not_leave_stale_index(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "乙"))
+        self.run_import()
+        self.write_rows(("m", "甲"), ("m", "甲"))
+        self.assertEqual(self.run_import().messages_imported, 1)
+        self.assert_history("甲", "乙", "甲")
+
+    def test_resume_moved_history_after_checkpoint_failure(self) -> None:
+        history = [("m", "甲"), ("m", "乙")]
+        self.write_rows(*history)
+        self.run_import()
+        self.write_rows(("other", "插入"), *history, ("m", "甲"))
+        save = EvidenceStore.set_checkpoint
+
+        def interrupted(store, key, offset, line, *args):
+            if line == 3:
+                raise OSError("模拟写检查点前中断")
+            save(store, key, offset, line, *args)
+
+        with patch.object(EvidenceStore, "set_checkpoint", interrupted):
+            with self.assertRaises(OSError):
+                self.run_import()
+        resumed = self.run_import()
+        self.assertEqual((resumed.messages_seen, resumed.messages_imported, resumed.duplicates), (2, 1, 1))
+        self.assert_history("甲", "乙", "甲")
+
+    def test_legacy_cache_rebuilds_positions_without_replaying_history(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "乙"))
+        self.run_import()
+        with EvidenceStore(self.database, self.archive) as store:
+            store.connection.executescript("""
+                CREATE TABLE source_records AS
+                SELECT messages.source_path, messages.source, messages.evidence_id,
+                       seq.record_hash, seq.line_number, messages.imported_at
+                FROM source_sequence AS seq JOIN messages USING (evidence_id);
+                DROP TABLE source_sequence;
+            """)
+        self.write_rows(("other", "插入"), ("m", "甲"), ("m", "乙"))
+        report = self.run_import()
+        self.assertEqual((report.messages_imported, report.duplicates), (1, 2))
+        self.assert_history("甲", "乙")
+        self.write_rows(("other", "插入"), ("m", "甲"))
+        self.run_import()
+        self.assert_history("甲", "乙", "甲")
 
 
 if __name__ == "__main__":

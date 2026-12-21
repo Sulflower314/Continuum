@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 
 from .models import MessageRecord, SearchResult
@@ -112,15 +113,18 @@ class EvidenceStore:
                 imported_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS source_records (
-                source_path TEXT NOT NULL,
-                source TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS source_sequence (
+                checkpoint_key TEXT NOT NULL,
                 evidence_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
                 record_hash TEXT NOT NULL,
                 line_number INTEGER NOT NULL,
-                imported_at TEXT NOT NULL,
-                PRIMARY KEY (source_path, source, evidence_id, line_number, record_hash)
+                byte_offset INTEGER NOT NULL,
+                pending INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (checkpoint_key, evidence_id, position)
             );
+            CREATE INDEX IF NOT EXISTS source_sequence_scan
+                ON source_sequence (checkpoint_key, pending, evidence_id, position);
             CREATE TABLE IF NOT EXISTS import_checkpoints (
                 source_path TEXT PRIMARY KEY,
                 byte_offset INTEGER NOT NULL,
@@ -147,7 +151,6 @@ class EvidenceStore:
             ("message_versions", "message_time_precision", "TEXT"),
             ("import_checkpoints", "prefix_hash", "TEXT NOT NULL DEFAULT ''"),
             ("archive_records", "status", "TEXT NOT NULL DEFAULT 'complete'"),
-            ("source_records", "line_number", "INTEGER NOT NULL DEFAULT 0"),
         ):
             self._add_column_if_missing(table, column, definition)
         self._migrate_source_records_if_needed()
@@ -159,34 +162,48 @@ class EvidenceStore:
             self._db().execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def _migrate_source_records_if_needed(self) -> None:
-        rows = self._db().execute("PRAGMA table_info(source_records)").fetchall()
-        line_number_is_primary = any(row[1] == "line_number" and row[5] > 0 for row in rows)
-        if line_number_is_primary:
+        db = self._db()
+        columns = {row[1] for row in db.execute("PRAGMA table_info(source_records)")}
+        if not columns:
             return
-        self._db().execute("ALTER TABLE source_records RENAME TO source_records_legacy")
-        self._db().execute(
-            """
-            CREATE TABLE source_records (
-                source_path TEXT NOT NULL,
-                source TEXT NOT NULL,
-                evidence_id TEXT NOT NULL,
-                record_hash TEXT NOT NULL,
-                line_number INTEGER NOT NULL,
-                imported_at TEXT NOT NULL,
-                PRIMARY KEY (source_path, source, evidence_id, line_number, record_hash)
-            )
-            """
-        )
-        self._db().execute(
-            """
-            INSERT INTO source_records
-                (source_path, source, evidence_id, record_hash, line_number, imported_at)
-            SELECT source_path, source, evidence_id, record_hash,
-                   COALESCE(line_number, 0), imported_at
-            FROM source_records_legacy
+        # 旧表累积了每行的历史哈希。按最后写入顺序取每个位置的基线，
+        # 只迁移去重信息，已保存的版本和原文保持不变。
+        line_expr = "COALESCE(NULLIF(line_number, 0), rowid)" if "line_number" in columns else "rowid"
+        keys: dict[str, list[str]] = {}
+        for (key,) in db.execute("SELECT source_path FROM import_checkpoints"):
+            path = key.rpartition("|source=")[0]
+            keys.setdefault(path, []).append(key)
+        rows = db.execute(
+            f"""
+            SELECT source_path, source, evidence_id, {line_expr} AS source_line, record_hash
+            FROM source_records WHERE rowid IN (
+                SELECT MAX(rowid) FROM source_records
+                GROUP BY source_path, source, evidence_id, {line_expr}
+            ) ORDER BY source_path, source, evidence_id, source_line
             """
         )
-        self._db().execute("DROP TABLE source_records_legacy")
+        for (path, source, evidence_id), history in groupby(rows, key=lambda row: row[:3]):
+            resolved = str(Path(path).resolve())
+            candidates = keys.get(resolved, [])
+            key = f"{resolved}|source={source}"
+            # 行内 source 可能覆盖了调用方指定的默认来源。
+            targets = [key] if key in candidates else candidates
+            position, last_hash = 0, None
+            for row in history:
+                digest = row["record_hash"]
+                if digest == last_hash:
+                    continue
+                position += 1
+                db.executemany(
+                    "INSERT OR REPLACE INTO source_sequence "
+                    "(checkpoint_key, evidence_id, position, record_hash, line_number, byte_offset) "
+                    "VALUES (?, ?, ?, ?, ?, 0)",
+                    [(target, evidence_id, position, digest, row["source_line"]) for target in targets],
+                )
+                last_hash = digest
+        # 旧缓存没有字节位置，下次读取时重建，并核对之前可能漏掉的原地回改。
+        db.execute("UPDATE import_checkpoints SET prefix_hash = ''")
+        db.execute("DROP TABLE source_records")
 
     def get_checkpoint(self, source_path: str) -> sqlite3.Row | None:
         return self._db().execute(
@@ -221,28 +238,74 @@ class EvidenceStore:
         )
         self._db().commit()
 
-    def has_source_record(self, record: MessageRecord, record_hash: str) -> bool:
-        row = self._db().execute(
-            """
-            SELECT 1 FROM source_records
-            WHERE source_path = ? AND source = ? AND evidence_id = ? AND line_number = ? AND record_hash = ?
-            """,
-            (record.source_path, record.source, record.evidence_id, record.line_number, record_hash),
-        ).fetchone()
-        return row is not None
+    def start_rescan(self, key: str, file_size: int) -> None:
+        """旧序列等待逐条匹配。新的扫描位置和检查点在同一事务中生效。"""
+        self._db().execute("UPDATE source_sequence SET pending = 1 WHERE checkpoint_key = ?", (key,))
+        self.set_checkpoint(key, 0, 0, file_size, False, hashlib.sha256(b"").hexdigest())
 
-    def mark_source_record(self, record: MessageRecord, record_hash: str) -> None:
-        self._db().execute(
+    def match_source_record(self, key: str, evidence_id: str, digest: str) -> tuple[int, bool]:
+        """按单条证据的变化顺序匹配，忽略物理行号以及连续重复的记录。"""
+        db = self._db()
+        last = db.execute(
+            "SELECT position, record_hash FROM source_sequence "
+            "WHERE checkpoint_key = ? AND pending = 0 AND evidence_id = ? "
+            "ORDER BY position DESC LIMIT 1",
+            (key, evidence_id),
+        ).fetchone()
+        if last is not None and last["record_hash"] == digest:
+            return last["position"], True
+        position = last["position"] + 1 if last is not None else 1
+        old = db.execute(
+            "SELECT record_hash FROM source_sequence "
+            "WHERE checkpoint_key = ? AND evidence_id = ? AND position = ?",
+            (key, evidence_id, position),
+        ).fetchone()
+        return position, old is not None and old["record_hash"] == digest
+
+    def mark_source_record(
+        self, key: str, record: MessageRecord, digest: str, position: int, offset: int, replay: bool,
+    ) -> None:
+        # 只复用共同前缀。首次不同之后的旧尾部不能掩盖后续回改。
+        db = self._db()
+        if not replay:
+            db.execute(
+                "DELETE FROM source_sequence WHERE checkpoint_key = ? AND pending = 1 AND evidence_id = ?",
+                (key, record.evidence_id),
+            )
+        else:
+            # 只更新当前定位信息，历史版本保留首次导入时的行号。
+            db.execute(
+                "UPDATE messages SET line_number = ? "
+                "WHERE evidence_id = ? AND source_path = ? AND content_hash = ? AND line_number != ?",
+                (record.line_number, record.evidence_id, record.source_path, record.content_hash, record.line_number),
+            )
+        db.execute(
             """
-            INSERT OR IGNORE INTO source_records
-                (source_path, source, evidence_id, record_hash, line_number, imported_at)
+            INSERT OR REPLACE INTO source_sequence
+                (checkpoint_key, evidence_id, position, record_hash, line_number, byte_offset)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (record.source_path, record.source, record.evidence_id, record_hash, record.line_number, record.imported_at),
+            (key, record.evidence_id, position, digest, record.line_number, offset),
         )
-        self._db().commit()
+        # 由 set_checkpoint 提交，保证中断重试从同一个位置开始。
 
-    def save_message(self, record: MessageRecord, *, force_version: bool = False) -> tuple[bool, bool]:
+    def shortened_sequences(self, key: str) -> list[sqlite3.Row]:
+        """新序列是旧序列的严格前缀时，最后一条保留的原文重新成为当前版本。"""
+        # 从未消费的旧尾部查找前一项，避免正常追加时遍历整个已匹配序列。
+        return self._db().execute(
+            """
+            SELECT current.line_number, current.byte_offset FROM source_sequence AS old
+            CROSS JOIN source_sequence AS current ON current.checkpoint_key = old.checkpoint_key
+                AND current.evidence_id = old.evidence_id AND current.position = old.position - 1
+            WHERE old.checkpoint_key = ? AND old.pending = 1 AND current.pending = 0
+            """,
+            (key,),
+        ).fetchall()
+
+    def finish_rescan(self, key: str) -> None:
+        self._db().execute("DELETE FROM source_sequence WHERE checkpoint_key = ? AND pending = 1", (key,))
+
+    def save_message(self, record: MessageRecord) -> tuple[bool, bool]:
         db = self._db()
         existing = db.execute("SELECT * FROM messages WHERE evidence_id = ?", (record.evidence_id,)).fetchone()
         if existing is None:
@@ -274,10 +337,8 @@ class EvidenceStore:
             )
             db.commit()
             return True, False
-        same_location_and_metadata = (
-            existing["source_path"] == record.source_path
-            and existing["line_number"] == record.line_number
-            and existing["role"] == record.role
+        same_metadata = (
+            existing["role"] == record.role
             and existing["event_time_raw"] == record.event_time_raw
             and existing["event_time"] == record.event_time
             and existing["event_time_timezone"] == record.event_time_timezone
@@ -287,9 +348,7 @@ class EvidenceStore:
             and existing["message_time_timezone"] == record.message_time_timezone
             and existing["message_time_precision"] == record.message_time_precision
         )
-        if existing["content_hash"] == record.content_hash and (
-            not force_version or same_location_and_metadata
-        ):
+        if existing["content_hash"] == record.content_hash and same_metadata:
             return False, True
         version = int(existing["current_version"]) + 1
         self._insert_version(record, version)
@@ -435,9 +494,14 @@ class EvidenceStore:
 
 
 def _file_prefix_hash(path: Path, length: int) -> str:
-    if length <= 0 or not path.exists():
-        return hashlib.sha256(b"").hexdigest()
+    return _file_prefix_hasher(path, length).hexdigest()
+
+
+def _file_prefix_hasher(path: Path, length: int):
+    """分块计算前缀哈希，校验通过后可继续累加新行。"""
     digest = hashlib.sha256()
+    if length <= 0 or not path.exists():
+        return digest
     with path.open("rb") as handle:
         remaining = length
         while remaining:
@@ -446,7 +510,7 @@ def _file_prefix_hash(path: Path, length: int) -> str:
                 break
             digest.update(chunk)
             remaining -= len(chunk)
-    return digest.hexdigest()
+    return digest
 
 
 def _truncate_partial_tail(path: Path) -> None:
