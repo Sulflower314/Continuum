@@ -1,0 +1,111 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from continuum.evidence import EvidenceStore, import_jsonl
+
+
+class EvidenceImportTests(unittest.TestCase):
+    def write_input(self, directory: Path) -> Path:
+        path = directory / "messages.jsonl"
+        rows = [
+            {
+                "source": "codex",
+                "account": "demo",
+                "workspace": "alpha",
+                "session_id": "s1",
+                "message_id": "m1",
+                "role": "user",
+                "content": "记忆系统需要可追溯证据",
+                "event_time": "2026-01-02T10:00:00+08:00",
+            },
+            {
+                "source": "codex",
+                "account": "demo",
+                "workspace": "alpha",
+                "session_id": "s1",
+                "message_id": "m1",
+                "role": "user",
+                "content": "记忆系统需要可追溯证据并支持审核",
+                "event_time": "2026-01-02T10:00:00+08:00",
+            },
+            {
+                "source": "codex",
+                "account": "demo",
+                "workspace": "alpha",
+                "session_id": "s1",
+                "message_id": "m1",
+                "role": "user",
+                "content": "记忆系统需要可追溯证据并支持审核",
+                "event_time": "2026-01-02T10:00:00+08:00",
+            },
+            {
+                "source": "codex",
+                "account": "demo",
+                "workspace": "alpha",
+                "session_id": "s1",
+                "message_id": "m2",
+                "role": "assistant",
+                "content": "时间线报告需要回查原文",
+            },
+            "坏 JSON",
+        ]
+        with path.open("w", encoding="utf-8", newline="\n") as handle:
+            for row in rows:
+                if isinstance(row, str):
+                    handle.write(row + "\n")
+                else:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return path
+
+    def test_import_is_reentrant_and_preserves_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = self.write_input(root)
+            archive = root / "archive"
+            database = root / "evidence.db"
+            first = import_jsonl(input_path, archive, database, source="codex")
+            self.assertEqual(first.messages_seen, 5)
+            self.assertEqual(first.failed_count, 1)
+            self.assertEqual(first.unknown_time_count, 1)
+            self.assertEqual(first.messages_imported, 3)
+            self.assertEqual(first.duplicates, 1)
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(store.count_messages(), 2)
+                result = store.search("审核")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(store.count_versions(result[0].evidence_id), 2)
+            second = import_jsonl(input_path, archive, database, source="codex")
+            self.assertEqual(second.messages_seen, 0)
+            self.assertEqual(second.failed_count, 0)
+
+    def test_dry_run_does_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = self.write_input(root)
+            report = import_jsonl(input_path, root / "archive", root / "evidence.db", dry_run=True)
+            self.assertTrue(report.dry_run)
+            self.assertEqual(report.messages_seen, 5)
+            self.assertFalse((root / "evidence.db").exists())
+            self.assertFalse((root / "archive").exists())
+
+    def test_time_filter_and_checkpoint_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            input_path = root / "messages.jsonl"
+            rows = [
+                {"session_id": "s", "message_id": "old", "content": "旧消息", "event_time": "2025-01-01"},
+                {"session_id": "s", "message_id": "new", "content": "新消息", "event_time": "2026-01-01"},
+            ]
+            input_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                result = store.search("消息", start_time="2026-01-01T00:00:00+00:00")
+                self.assertEqual([item.content for item in result], ["新消息"])
+
+
+if __name__ == "__main__":
+    unittest.main()

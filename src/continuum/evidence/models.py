@@ -1,0 +1,56 @@
+"""原始证据层使用的数据结构。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class MessageRecord:
+    """一条可复核的来源消息。"""
+
+    evidence_id: str
+    source: str
+    account: str
+    workspace: str
+    session_id: str
+    message_id: str
+    role: str
+    content: str
+    content_hash: str
+    event_time_raw: str | None
+    event_time: str | None
+    event_time_timezone: str | None
+    event_time_precision: str | None
+    source_path: str
+    line_number: int
+    imported_at: str
+    raw: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    """一次导入的可审计统计。"""
+
+    files_seen: int
+    sessions_seen: int
+    messages_seen: int
+    messages_imported: int
+    duplicates: int
+    unknown_time_count: int
+    failed_count: int
+    dry_run: bool
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """原文检索结果。"""
+
+    evidence_id: str
+    source: str
+    session_id: str
+    role: str
+    content: str
+    event_time: str | None
+    event_time_raw: str | None
