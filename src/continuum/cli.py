@@ -162,8 +162,6 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     expected_revision=arguments.expected_revision,
                     actor=arguments.actor,
                     reason=arguments.reason,
-                    verification=arguments.verification,
-                    user_confirmed=arguments.user_confirmed,
                     evidence_refs=arguments.evidence_ref,
                     **update_values,
                 ).to_dict()
@@ -174,6 +172,8 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     expected_revision=arguments.expected_revision,
                     actor=arguments.actor,
                     reason=arguments.reason,
+                    verification=arguments.verification,
+                    user_confirmed=arguments.user_confirmed,
                     evidence_refs=arguments.evidence_ref,
                     **(
                         {"next_action": arguments.next_action}

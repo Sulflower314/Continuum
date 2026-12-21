@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from .models import Handoff, Task, TaskEvent, TaskStatus
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _UNSET = object()
 _STATUS_VALUES = tuple(status.value for status in TaskStatus)
 _TERMINAL_STATUSES = {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}
@@ -154,6 +154,7 @@ class TaskStore:
                 raise ValidationError("数据库已经被其他模块使用")
         db.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS tasks (
                 task_id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -181,6 +182,7 @@ class TaskStore:
                 reason TEXT,
                 verification TEXT,
                 evidence_refs_json TEXT NOT NULL,
+                user_confirmed INTEGER CHECK (user_confirmed IN (0, 1)),
                 UNIQUE (task_id, revision),
                 FOREIGN KEY (task_id) REFERENCES tasks(task_id)
             );
@@ -191,6 +193,12 @@ class TaskStore:
                 ON task_events(task_id, revision);
             """
         )
+        # 旧事件没有独立的确认标记。保留 NULL，不能根据自由文本推断用户确认。
+        if "user_confirmed" not in {row[1] for row in db.execute("PRAGMA table_info(task_events)")}:
+            db.execute(
+                "ALTER TABLE task_events ADD COLUMN user_confirmed INTEGER "
+                "CHECK (user_confirmed IN (0, 1))"
+            )
         db.execute("PRAGMA application_id = 0x43544D54")
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         db.commit()
@@ -233,16 +241,17 @@ class TaskStore:
             if existing_row is not None:
                 existing = _task_from_row(existing_row)
                 creation = db.execute(
-                    "SELECT actor, evidence_refs_json FROM task_events "
-                    "WHERE task_id = ? AND revision = 1",
+                    "SELECT after_json, actor, evidence_refs_json FROM task_events "
+                    "WHERE task_id = ? AND revision = 1 AND event_type = 'created'",
                     (task_id,),
                 ).fetchone()
+                original = json.loads(creation["after_json"]) if creation is not None else {}
                 same_request = (
                     creation is not None
-                    and existing.project_id == project_id
-                    and existing.goal == goal
-                    and existing.next_action == task.next_action
-                    and existing.owner == task.owner
+                    and original["project_id"] == task.project_id
+                    and original["goal"] == task.goal
+                    and original["next_action"] == task.next_action
+                    and original["owner"] == task.owner
                     and creation["actor"] == actor
                     and tuple(json.loads(creation["evidence_refs_json"])) == refs
                 )
@@ -376,6 +385,8 @@ class TaskStore:
         refs = _validate_evidence_refs(evidence_refs)
         reason = _optional_text(reason, "reason")
         verification = _optional_text(verification, "verification")
+        if not isinstance(user_confirmed, bool):
+            raise ValidationError("user_confirmed 必须是布尔值")
         db = self._db()
         try:
             self._begin_write(db)
@@ -410,6 +421,7 @@ class TaskStore:
                 reason,
                 verification,
                 refs,
+                user_confirmed=user_confirmed,
             )
             db.commit()
             return updated
@@ -514,6 +526,8 @@ class TaskStore:
         reason: str | None,
         verification: str | None,
         evidence_refs: tuple[str, ...],
+        *,
+        user_confirmed: bool = False,
     ) -> None:
         cursor = db.execute(
             """
@@ -545,6 +559,7 @@ class TaskStore:
             evidence_refs,
             reason,
             verification,
+            user_confirmed=user_confirmed,
         )
 
     def _insert_event(
@@ -558,14 +573,16 @@ class TaskStore:
         evidence_refs: tuple[str, ...],
         reason: str | None = None,
         verification: str | None = None,
+        *,
+        user_confirmed: bool = False,
     ) -> None:
         after = task.to_dict()
         db.execute(
             """
             INSERT INTO task_events (
                 event_id, task_id, revision, event_type, before_json, after_json,
-                actor, recorded_at, reason, verification, evidence_refs_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                actor, recorded_at, reason, verification, evidence_refs_json, user_confirmed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uuid.uuid4().hex,
@@ -579,6 +596,7 @@ class TaskStore:
                 reason,
                 verification,
                 json.dumps(list(evidence_refs), ensure_ascii=False),
+                int(user_confirmed),
             ),
         )
 
@@ -660,5 +678,6 @@ def _event_from_row(row: sqlite3.Row) -> TaskEvent:
         recorded_at=row["recorded_at"],
         reason=row["reason"],
         verification=row["verification"],
+        user_confirmed=bool(row["user_confirmed"]) if row["user_confirmed"] is not None else None,
         evidence_refs=tuple(json.loads(row["evidence_refs_json"])),
     )

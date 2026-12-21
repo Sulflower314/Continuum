@@ -67,6 +67,63 @@ class TaskStateTests(unittest.TestCase):
                 with self.assertRaises(DuplicateTaskError):
                     store.create_task("task-1", "p", "另一个目标", actor="user")
 
+    def test_create_retry_compares_original_request_and_returns_current_snapshot(self) -> None:
+        request = dict(task_id="t", project_id="p", goal="初始", actor="user",
+                       next_action="开始", owner="a", evidence_refs=["ev-1"])
+        changes = dict(goal="新目标", next_action="复审", owner="b")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tasks.db"
+            with TaskStore(path) as store:
+                store.create_task(**request)
+                current = store.update_task("t", expected_revision=1, actor="codex", **changes)
+            with TaskStore(path) as store:
+                self.assertEqual(store.create_task(**request), current)
+                for conflict in (changes, {"actor": "other"}, {"evidence_refs": []}):
+                    with self.subTest(conflict=conflict), self.assertRaises(DuplicateTaskError):
+                        store.create_task(**(request | conflict))
+                self.assertEqual(store.get_task("t"), current)
+                self.assertEqual(len(store.list_events("t")), 2)
+
+    def test_confirmation_survives_custom_reason_and_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tasks.db"
+            with TaskStore(path) as store:
+                store.create_task("t", "p", "目标", actor="user")
+                store.transition_task(
+                    "t", "completed", expected_revision=1, actor="codex",
+                    user_confirmed=True, reason="ready", verification="tests passed",
+                )
+            with TaskStore(path) as store:
+                event = store.list_events("t")[-1]
+                self.assertIs(event.user_confirmed, True)
+                self.assertEqual(event.reason, "ready")
+                self.assertEqual(event.verification, "tests passed")
+                self.assertIs(store.get_handoff("t").to_dict()["events"][-1]["user_confirmed"], True)
+
+    def test_v1_events_do_not_infer_confirmation_from_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tasks.db"
+            with TaskStore(path) as store:
+                store.create_task("t", "p", "目标", actor="user")
+                store.update_task("t", actor="user", expected_revision=1, reason="user_confirmed")
+                db = store.connection
+                db.executescript("""
+                    ALTER TABLE task_events DROP COLUMN user_confirmed;
+                    PRAGMA user_version = 1;
+                """)
+            with TaskStore(path) as store:
+                old_event = store.list_events("t")[-1]
+                self.assertEqual(old_event.reason, "user_confirmed")
+                self.assertIsNone(old_event.user_confirmed)
+                store.transition_task(
+                    "t", "completed", actor="user", expected_revision=2,
+                    reason="ready", user_confirmed=True,
+                )
+            with TaskStore(path) as store:
+                handoff = store.get_handoff("t")
+                self.assertEqual(handoff.schema_version, 2)
+                self.assertIs(handoff.events[-1].user_confirmed, True)
+
     def test_revision_conflict_does_not_change_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

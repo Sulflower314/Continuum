@@ -63,6 +63,7 @@ class TaskEvent:
     reason: str | None
     verification: str | None
     evidence_refs: tuple[str, ...]
+    user_confirmed: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +77,7 @@ class TaskEvent:
             "recorded_at": self.recorded_at,
             "reason": self.reason,
             "verification": self.verification,
+            "user_confirmed": self.user_confirmed,
             "evidence_refs": list(self.evidence_refs),
         }
 
