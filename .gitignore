@@ -1,0 +1,105 @@
+# ---- Python 构建与缓存 ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+develop-eggs/
+*.egg
+.installed.cfg
+
+# 测试、类型检查与覆盖率缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# ---- 临时虚拟环境 ----
+.venv/
+venv/
+env/
+.venv-*/
+venv-*/
+
+# ---- 编辑器与系统临时文件 ----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 真实环境变量与私有配置 ----
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+config.local.*
+config.private.*
+private/
+secrets/
+
+# ---- 个人档案数据（真实数据只放在仓库外，见 .env.example） ----
+data/
+profile/
+profiles/
+profile_data/
+personal_data/
+user_data/
+
+# ---- 数据库文件（SQLite 及其日志、WAL 文件） ----
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.db3
+*.db3-journal
+*.db3-wal
+*.db3-shm
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# ---- 日志 ----
+*.log
+*.log.*
+logs/
+
+# ---- 密钥与证书 ----
+*.key
+*.pem
+*.p12
+*.pfx
+*.ppk
+*.jks
+*.keystore
+.ssh/
+id_rsa
+id_rsa.*
+id_dsa
+id_dsa.*
+id_ecdsa
+id_ecdsa.*
+id_ed25519
+id_ed25519.*
+
+# ---- JSONL 数据：默认全部忽略，仅放行根目录 tests/synthetic_fixtures 下的人工合成夹具 ----
+*.jsonl
+!tests/synthetic_fixtures/**/*.jsonl
