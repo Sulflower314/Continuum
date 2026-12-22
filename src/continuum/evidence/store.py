@@ -405,7 +405,13 @@ class EvidenceStore:
              record.imported_at),
         )
 
-    def archive_record(self, record: MessageRecord, record_hash: str) -> bool:
+    def archive_record(
+        self,
+        record: MessageRecord,
+        record_hash: str,
+        *,
+        raw: dict[str, object] | None = None,
+    ) -> bool:
         db = self._db()
         existing = db.execute(
             "SELECT status, archive_path FROM archive_records WHERE record_hash = ?",
@@ -437,7 +443,7 @@ class EvidenceStore:
                 (record_hash, str(path), record.imported_at),
             )
             db.commit()
-        payload = dict(record.raw)
+        payload = dict(record.raw if raw is None else raw)
         payload["evidence_id"] = record.evidence_id
         payload["_archive_record_hash"] = record_hash
         with path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -448,6 +454,17 @@ class EvidenceStore:
         )
         db.commit()
         return True
+
+    def update_source_location(self, record: MessageRecord) -> None:
+        """更新当前消息的来源定位，同时保留历史版本中的旧定位。"""
+        self._db().execute(
+            """
+            UPDATE messages SET source_path = ?, line_number = ?, imported_at = ?
+            WHERE evidence_id = ? AND content_hash = ?
+            """,
+            (record.source_path, record.line_number, record.imported_at, record.evidence_id, record.content_hash),
+        )
+        self._db().commit()
 
     def search(self, query: str, start_time: str | None = None, end_time: str | None = None, *, source: str | None = None, time_kind: str = "event") -> list[SearchResult]:
         if time_kind not in {"event", "message"}:
