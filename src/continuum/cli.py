@@ -180,8 +180,10 @@ def build_parser() -> argparse.ArgumentParser:
     work.add_argument("--limit", type=int, default=100)
 
     from .obsidian.cli import add_obsidian_parser
+    from .timeline.cli import add_timeline_parser
 
     add_obsidian_parser(task_parser)
+    add_timeline_parser(task_parser)
     return parser
 
 
@@ -268,6 +270,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .obsidian.cli import run_obsidian_command
 
         return run_obsidian_command(arguments)
+    if arguments.command == "timeline":
+        from .timeline.cli import run_timeline_command
+
+        return run_timeline_command(arguments)
     return 0
 
 
