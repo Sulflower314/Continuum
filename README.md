@@ -16,6 +16,8 @@ Issue #8 提供可重建的 Obsidian 任务首页、项目快照、任务详情�
 
 Issue #9 提供版本化的个人时间线报告。报告可以按事件时间或消息时间生成月度、年度或自定义范围，保留模糊精度和未知时间，列出任务事件、来源覆盖、数据缺口以及可回查的 evidence ID。重复生成同一范围会产生新版本，历史正文和摘要保存在 `timeline.db`，Obsidian 报告索引会同步更新。
 
+Issue #10 提供数据维护流程。`ctm maintenance verify` 使用合成数据演练增量导入、损坏记录、失败重试、离线记忆后端、备份轮换、清理期限、恢复迁移、删除和重新导入。备份清单保存文件校验值，恢复后会重新打开各数据层执行兼容迁移。详细命令和测量口径见 [`docs/maintenance.md`](docs/maintenance.md)。
+
 ## Windows 开发
 
 需要 Python 3.11 或更高版本。建议在 PowerShell 中创建仓库外的虚拟环境，安装本地项目后运行基础检查。
@@ -50,6 +52,14 @@ ctm obsidian task-home --db .\tasks.db --memory-db D:\ContinuumData\memory.db --
 同一生成目录一次只允许一个同步。若同步锁已被占用，请等待当前同步结束后重试。生成器在 `.continuum-task-home.lock` 上持有系统文件锁，进程结束时自动释放。预览模式不会创建或获取此锁。
 
 时间线报告通过 `ctm timeline report` 生成，`--timeline event` 使用事件时间，`--timeline message` 使用消息时间。`--project-id` 可以限制证据 workspace 和任务 project_id。报告版本可以通过 `ctm timeline list` 和 `ctm timeline compare` 查看。
+
+维护操作可以通过 `ctm maintenance` 进入。
+
+```powershell
+ctm maintenance verify --json
+ctm maintenance backup --data-dir D:\ContinuumData --backup-root D:\ContinuumBackups --generated-dir D:\Notes\ContinuumGenerated --retention-days 30 --json
+ctm maintenance measure --data-dir D:\ContinuumData --generated-dir D:\Notes\ContinuumGenerated --json
+```
 
 ```powershell
 ctm timeline report --period monthly --year 2026 --month 1 --timeline event --json
