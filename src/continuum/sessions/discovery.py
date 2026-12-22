@@ -110,12 +110,12 @@ def _read_session_suffix(
     start_line: int,
     file_size: int,
     context: dict[str, Any],
-) -> tuple[list[tuple[int, dict[str, Any]]], int, int, str, int]:
+) -> tuple[list[tuple[int, dict[str, Any], dict[str, Any]]], int, int, str, int]:
     if start_offset:
         prefix_hasher = _file_prefix_hasher(path, start_offset)
     else:
         prefix_hasher = hashlib.sha256()
-    records: list[tuple[int, dict[str, Any]]] = []
+    records: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     parse_failed_lines = 0
     line_number = start_line
     end_offset = start_offset
@@ -136,7 +136,7 @@ def _read_session_suffix(
                 continue
             normalized = _normalize_record(item, path, source, account, context)
             if normalized is not None:
-                records.append((line_number, normalized))
+                records.append((line_number, normalized, item))
     return records, end_offset, line_number, prefix_hasher.hexdigest(), parse_failed_lines
 
 
@@ -240,13 +240,14 @@ def _import_session_file(
         return _empty_file_report(dry_run, unreadable=True)
 
     report = import_records(
-        [item for _, item in records],
+        [item for _, item, _ in records],
         archive_dir,
         index_db,
         source_path=path,
         source=source,
         dry_run=dry_run,
-        line_numbers=[line_number for line_number, _ in records],
+        line_numbers=[line_number for line_number, _, _ in records],
+        raw_records=[raw for _, _, raw in records],
     )
     if not dry_run:
         _save_checkpoint(path, source, account, index_db, archive_dir, end_offset, line_number, file_size, prefix_hash)

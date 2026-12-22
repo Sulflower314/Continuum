@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -64,6 +65,44 @@ class SessionDiscoveryTests(unittest.TestCase):
                 result = store.search("导入测试", source="codex")
                 self.assertEqual(len(result), 2)
                 self.assertEqual(result[0].session_id, "s1")
+
+    def test_rescan_updates_current_source_line_and_archives_raw_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "sessions" / "rollout.jsonl"
+            first = {
+                "type": "response_item",
+                "timestamp": "2026-01-02T10:00:00Z",
+                "payload": {"type": "message", "role": "user", "content": "原始记录测试"},
+            }
+            write_jsonl(source, [
+                {"type": "session_meta", "payload": {"id": "s1", "cwd": "/synthetic/project"}},
+                first,
+            ])
+            database = root / "evidence.db"
+            archive = root / "archive"
+            import_session_files("codex", archive, database, roots=[source])
+            write_jsonl(source, [{
+                "type": "session_meta", "payload": {"id": "s1", "cwd": "/synthetic/project"},
+            }, {
+                "type": "response_item",
+                "timestamp": "2026-01-02T10:00:01Z",
+                "payload": {"type": "message", "role": "assistant", "content": "新增记录"},
+            }, first])
+            import_session_files("codex", archive, database, roots=[source])
+            with EvidenceStore(database, archive) as store:
+                content_hash = hashlib.sha256("原始记录测试".encode("utf-8")).hexdigest()
+                row = store.connection.execute(
+                    "SELECT line_number FROM messages WHERE content_hash = ?", (content_hash,)
+                ).fetchone()
+                self.assertEqual(row[0], 3)
+            archive_rows = [
+                json.loads(line)
+                for path in archive.glob("*.jsonl")
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(archive_rows[0]["type"], "response_item")
+            self.assertEqual(archive_rows[0]["payload"]["type"], "message")
 
     def test_archive_failure_does_not_leave_session_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

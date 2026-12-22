@@ -31,7 +31,7 @@ ctm task --db .\tasks.db handoff task-1
 
 如果环境不能联网，需要提前在虚拟环境中提供 `setuptools`，再使用 `--no-index --no-build-isolation --no-deps .` 安装本地项目。
 
-真实数据目录通过 `.env` 中的 `CONTINUUM_DATA_DIR` 约定，并应位于仓库之外。`.env.example` 只提供示例，不包含密钥或个人路径。
+真实数据目录通过环境变量 `CONTINUUM_DATA_DIR` 约定，并应位于仓库之外。`.env.example` 只提供示例，不包含密钥或个人路径。PowerShell 会话中可先执行 `$env:CONTINUUM_DATA_DIR = 'C:/Users/your-name/AppData/Local/Continuum/data'`。
 
 ## 本地会话接入
 

@@ -217,6 +217,7 @@ def import_records(
     dry_run: bool = False,
     line_number_start: int = 0,
     line_numbers: Iterable[int] | None = None,
+    raw_records: Iterable[dict[str, Any]] | None = None,
 ) -> ImportReport:
     """导入已规范化的记录，并保留原始会话文件作为来源路径。"""
     path = Path(source_path)
@@ -232,11 +233,18 @@ def import_records(
     if store is not None:
         store.open()
     try:
-        if line_numbers is None:
-            record_items = enumerate(records, start=line_number_start + 1)
+        if line_numbers is None and raw_records is None:
+            record_items = ((line_number, item, item) for line_number, item in enumerate(records, start=line_number_start + 1))
+        elif line_numbers is None:
+            record_items = (
+                (line_number, item, raw_item)
+                for line_number, (item, raw_item) in enumerate(zip(records, raw_records), start=line_number_start + 1)
+            )
+        elif raw_records is None:
+            record_items = ((line_number, item, item) for line_number, item in zip(line_numbers, records))
         else:
-            record_items = zip(line_numbers, records)
-        for line_number, item in record_items:
+            record_items = zip(line_numbers, records, raw_records)
+        for line_number, item, archive_item in record_items:
             messages_seen += 1
             try:
                 if not isinstance(item, dict):
@@ -255,13 +263,15 @@ def import_records(
                 raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
             record_hash = hashlib.sha256(
                 json.dumps(
-                    {"evidence_id": record.evidence_id, "record": item},
+                    {"evidence_id": record.evidence_id, "record": archive_item},
                     ensure_ascii=False,
                     sort_keys=True,
                 ).encode("utf-8")
             ).hexdigest()
-            store.archive_record(record, record_hash)
+            store.archive_record(record, record_hash, raw=archive_item)
             is_new, is_duplicate = store.save_message(record)
+            if is_duplicate:
+                store.update_source_location(record)
             if is_new:
                 messages_imported += 1
             if is_duplicate:
