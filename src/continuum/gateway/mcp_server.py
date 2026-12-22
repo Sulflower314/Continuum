@@ -9,7 +9,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import McpError
 
 from .. import __version__
-from .service import OPERATIONS, GatewayError, Principal, TaskGateway
+from .service import GatewayError, Principal, TaskGateway
 
 
 async def serve_mcp(gateway: TaskGateway, principal: Principal) -> None:
@@ -17,18 +17,19 @@ async def serve_mcp(gateway: TaskGateway, principal: Principal) -> None:
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
+        operations = gateway.operations_for(principal)
         return [
             types.Tool(
                 name=name, description=op.description, inputSchema=op.schema.model_json_schema(),
                 annotations=types.ToolAnnotations(readOnlyHint=not op.writes),
             )
-            for name, op in OPERATIONS.items()
+            for name, op in operations.items()
             if principal.can_write or not op.writes
         ]
 
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
         name = request.params.name
-        if name not in OPERATIONS:
+        if name not in gateway.operations_for(principal):
             raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Unknown task tool."))
         try:
             result = await asyncio.to_thread(gateway.call, principal, name, request.params.arguments or {})

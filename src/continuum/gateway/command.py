@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 
 def run_gateway(arguments: argparse.Namespace) -> int:
     try:
+        from ..memory.backend import HindsightMemoryBackend
         from .service import Principal, TaskGateway
 
-        gateway = TaskGateway(arguments.db)
+        evidence_database = arguments.evidence_db
+        memory_database = arguments.memory_db
+        hindsight_url = arguments.hindsight_url or os.environ.get("CONTINUUM_HINDSIGHT_URL")
+        backend = HindsightMemoryBackend(hindsight_url) if hindsight_url else None
+        gateway = TaskGateway(
+            arguments.db, evidence_database=evidence_database, memory_database=memory_database, memory_backend=backend,
+        )
         if arguments.transport == "mcp":
             from .mcp_server import serve_mcp
 
             principal = Principal(
                 actor=arguments.actor, project_id=arguments.project_id, can_write=arguments.allow_write,
+                can_read_memory=arguments.allow_memory, can_read_restricted=arguments.allow_restricted,
+                allowed_memory_scopes=arguments.memory_scope, allowed_purposes=arguments.memory_purpose,
             )
             asyncio.run(serve_mcp(gateway, principal))
         else:

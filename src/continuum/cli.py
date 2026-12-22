@@ -15,6 +15,9 @@ from .tasks import TaskStore, TaskStatus, TaskStoreError
 from .evidence.models import ImportReport
 from .sessions.discovery import import_session_files, normalize_source
 from .sessions.coverage import default_coverage_report
+from .memory import MemoryStatus, MemoryStore
+from .memory.backend import DisabledMemoryBackend, HindsightMemoryBackend
+from .memory.queue import ExtractionQueue
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -96,11 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     reopen.add_argument("--evidence-ref", action="append", default=[])
     gateway = task_parser.add_parser("gateway", help="启动本地任务网关。")
     gateway.add_argument("--db", type=Path, default=_default_task_database(), help="任务数据库路径。")
+    gateway.add_argument("--evidence-db", type=Path, help="只读证据数据库路径，启用记忆网关。")
+    gateway.add_argument("--memory-db", type=Path, help="语义记忆数据库路径，启用记忆网关。")
+    gateway.add_argument("--hindsight-url", help="Hindsight 本地服务地址，未设置时语义后端保持关闭。")
     transports = gateway.add_subparsers(dest="transport", required=True)
     mcp = transports.add_parser("mcp", help="通过 stdio 提供 MCP 任务工具。")
     mcp.add_argument("--actor", required=True, help="记录在任务事件里的调用者。")
     mcp.add_argument("--project-id", required=True, help="此实例可访问的项目。")
     mcp.add_argument("--allow-write", action="store_true", help="授权此实例修改任务。")
+    mcp.add_argument("--allow-memory", action="store_true", help="授权此实例读取语义记忆。")
+    mcp.add_argument("--memory-scope", action="append", default=[], help="授权的记忆 scope，可重复指定。")
+    mcp.add_argument("--memory-purpose", action="append", default=[], help="授权的召回用途，可重复指定。")
+    mcp.add_argument("--allow-restricted", action="store_true", help="允许读取受限记忆。")
     http = transports.add_parser("http", help="在 127.0.0.1 上提供 JSON 任务接口。")
     http.add_argument("--callers", type=Path, required=True, help="调用者及其令牌环境变量的 JSON 配置。")
     http.add_argument("--port", type=int, default=8765, help="本机端口，0 表示自动分配。")
@@ -135,6 +145,39 @@ def build_parser() -> argparse.ArgumentParser:
     session_import.add_argument("--json", action="store_true", help="以 JSON 输出统计结果。")
     coverage = session_commands.add_parser("coverage", help="输出会话来源覆盖报告。")
     coverage.add_argument("--json", action="store_true", help="以 JSON 输出覆盖报告。")
+    memory = task_parser.add_parser("memory", help="管理候选语义记忆和审核状态。")
+    memory.add_argument("--db", type=Path, default=_default_memory_database(), help="语义记忆数据库路径。")
+    memory.add_argument("--json", action="store_true", help="以 JSON 输出结果。")
+    memory_commands = memory.add_subparsers(dest="memory_command", required=True)
+    enqueue = memory_commands.add_parser("enqueue", help="加入一条待审核的结构化候选记忆。")
+    for name in ("content", "subject", "predicate", "value", "kind", "scope", "sensitivity"):
+        enqueue.add_argument(f"--{name}", required=True)
+    enqueue.add_argument("--confidence", type=float, default=0.5)
+    enqueue.add_argument("--valid-from")
+    enqueue.add_argument("--valid-to")
+    enqueue.add_argument("--evidence-id", action="append", required=True)
+    enqueue.add_argument("--evidence-version", action="append", type=int, required=True)
+    enqueue.add_argument("--source-role", default="user")
+    listing_memory = memory_commands.add_parser("list", help="列出语义记忆。")
+    listing_memory.add_argument("--status", choices=[status.value for status in MemoryStatus])
+    review = memory_commands.add_parser("review", help="审核、冲突标记或撤回记忆。")
+    review.add_argument("memory_id")
+    review.add_argument("--action", choices=("approve", "reject", "dispute", "retract", "supersede"), required=True)
+    review.add_argument("--expected-revision", type=int, required=True)
+    review.add_argument("--actor", required=True)
+    review.add_argument("--reason", required=True)
+    correct = memory_commands.add_parser("correct", help="修正记忆并生成待审核的新版本。")
+    correct.add_argument("memory_id")
+    correct.add_argument("--content", required=True)
+    correct.add_argument("--value", required=True)
+    correct.add_argument("--expected-revision", type=int, required=True)
+    correct.add_argument("--actor", required=True)
+    correct.add_argument("--reason", required=True)
+    correct.add_argument("--valid-from")
+    correct.add_argument("--valid-to")
+    work = memory_commands.add_parser("work", help="处理提取队列并同步已审核记忆。")
+    work.add_argument("--hindsight-url")
+    work.add_argument("--limit", type=int, default=100)
     return parser
 
 
@@ -215,6 +258,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_session_import(arguments)
     if arguments.command == "sessions" and arguments.sessions_command == "coverage":
         return _run_session_coverage(arguments)
+    if arguments.command == "memory":
+        return _run_memory_command(arguments)
     return 0
 
 
@@ -226,6 +271,57 @@ def _default_task_database() -> Path:
     if data_dir:
         return Path(data_dir) / "tasks.db"
     return Path.home() / ".continuum" / "tasks.db"
+
+
+def _default_memory_database() -> Path:
+    configured = os.environ.get("CONTINUUM_MEMORY_DB")
+    if configured:
+        return Path(configured)
+    data_dir = os.environ.get("CONTINUUM_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "memory.db"
+    return Path.home() / ".continuum" / "memory.db"
+
+
+def _run_memory_command(arguments: argparse.Namespace) -> int:
+    try:
+        with MemoryStore(arguments.db) as store:
+            if arguments.memory_command == "enqueue":
+                candidate_id = store.enqueue_candidate(
+                    content=arguments.content, subject=arguments.subject, predicate=arguments.predicate,
+                    value=arguments.value, kind=arguments.kind, scope=arguments.scope,
+                    sensitivity=arguments.sensitivity, confidence=arguments.confidence,
+                    valid_from=arguments.valid_from, valid_to=arguments.valid_to,
+                    evidence_ids=arguments.evidence_id, evidence_versions=arguments.evidence_version,
+                    source_role=arguments.source_role,
+                )
+                result = {"candidate_id": candidate_id}
+            elif arguments.memory_command == "list":
+                status = MemoryStatus(arguments.status) if arguments.status else None
+                result = [memory.to_dict() for memory in store.list_memories(status)]
+            elif arguments.memory_command == "review":
+                result = store.review_memory(
+                    arguments.memory_id, action=arguments.action, actor=arguments.actor,
+                    reason=arguments.reason, expected_revision=arguments.expected_revision,
+                ).to_dict()
+            elif arguments.memory_command == "correct":
+                result = store.correct_memory(
+                    arguments.memory_id, content=arguments.content, value=arguments.value,
+                    actor=arguments.actor, reason=arguments.reason, expected_revision=arguments.expected_revision,
+                    valid_from=arguments.valid_from, valid_to=arguments.valid_to,
+                ).to_dict()
+            else:
+                backend = HindsightMemoryBackend(arguments.hindsight_url) if arguments.hindsight_url else DisabledMemoryBackend()
+                queue = ExtractionQueue(store, backend)
+                result = {
+                    "processed": [memory.to_dict() for memory in queue.process_all(arguments.limit)],
+                    "synced": [] if not arguments.hindsight_url else [memory.to_dict() for memory in queue.sync_approved(arguments.limit)],
+                }
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"错误: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
 
 
 def _run_task_command(arguments: argparse.Namespace) -> int:

@@ -12,6 +12,8 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic import ValidationError as InputError
 
+from ..memory.backend import MemoryBackend
+from ..memory.service import MEMORY_OPERATIONS, MemoryAccessError, MemoryOperation, MemoryService, MemoryUnavailableError
 from ..tasks import (
     DatabaseBusyError,
     DuplicateTaskError,
@@ -41,6 +43,11 @@ class Principal(Input):
     actor: Identifier
     project_id: Identifier
     can_write: bool = False
+    can_read_memory: bool = False
+    can_read_restricted: bool = False
+    can_review_memory: bool = False
+    allowed_memory_scopes: list[Identifier] = Field(default_factory=list)
+    allowed_purposes: list[Identifier] = Field(default_factory=list)
 
 
 class TaskId(Input):
@@ -112,11 +119,31 @@ class GatewayError(Exception):
 
 
 class TaskGateway:
-    def __init__(self, database: Path) -> None:
+    def __init__(
+        self,
+        database: Path,
+        *,
+        evidence_database: Path | None = None,
+        memory_database: Path | None = None,
+        memory_backend: MemoryBackend | None = None,
+    ) -> None:
         self.database = database
+        self.memory_service = None
+        if evidence_database is not None and memory_database is not None:
+            self.memory_service = MemoryService(
+                evidence_database=evidence_database, memory_database=memory_database, backend=memory_backend,
+            )
+
+    def operations_for(self, principal: Principal) -> dict[str, Operation | MemoryOperation]:
+        operations: dict[str, Operation | MemoryOperation] = dict(OPERATIONS)
+        if self.memory_service is not None and principal.can_read_memory:
+            operations.update(MEMORY_OPERATIONS)
+        return operations
 
     def call(self, principal: Principal, name: str, arguments: dict[str, Any]) -> Any:
-        operation = OPERATIONS.get(name)
+        operation = self.operations_for(principal).get(name)
+        if operation is None and name in MEMORY_OPERATIONS and self.memory_service is not None:
+            raise GatewayError(403, "forbidden", "This identity has no semantic memory access.")
         if operation is None:
             raise GatewayError(404, "unknown_operation", "Unknown task operation.")
         if operation.writes and not principal.can_write:
@@ -125,6 +152,17 @@ class TaskGateway:
             values = operation.schema.model_validate(arguments).model_dump(exclude_unset=True)
         except InputError as exc:
             raise GatewayError(400, "invalid_arguments", "Arguments do not match the operation schema.") from exc
+        if name in MEMORY_OPERATIONS:
+            try:
+                return self.memory_service.call(principal, name, values) if self.memory_service is not None else None
+            except MemoryAccessError as exc:
+                raise GatewayError(403, "forbidden", str(exc)) from exc
+            except MemoryUnavailableError as exc:
+                raise GatewayError(503, "memory_unavailable", str(exc)) from exc
+            except (FileNotFoundError, OSError) as exc:
+                raise GatewayError(503, "evidence_unavailable", "Evidence database is unavailable.") from exc
+            except ValueError as exc:
+                raise GatewayError(400, "invalid_arguments", str(exc)) from exc
         try:
             with TaskStore(self.database) as store:
                 return self._call(store, principal, name, values)

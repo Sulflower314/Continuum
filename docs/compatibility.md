@@ -49,3 +49,5 @@ ctm sessions coverage --json
 - 上游资料包括版本发布页、安装文档、配置文档和官方隐私或导出说明。它们只说明组件自身的支持范围和获取方式，不替代本项目的脱敏样本验证。
 - 本地测试只覆盖 Continuum 的 Python 工程、`ctm` CLI、合成会话记录和证据层导入，不代表外部客户端已经安装、启动或联调。
 - CASS 和 Hindsight 尚未在本机安装、启动或接入。Obsidian 尚未作为事实来源接入。
+
+Issue #7 的 Fake 后端和 Hindsight HTTP 请求合同已通过本地合成测试。Hindsight 真实服务、模型配置和端到端召回质量尚未在本机验证。

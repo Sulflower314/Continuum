@@ -55,8 +55,9 @@ class TaskHandler(BaseHTTPRequestHandler):
         try:
             self._check_host()
             principal = self._authenticate()
-            prefix = "/v1/tasks/"
-            if not self.path.startswith(prefix):
+            prefixes = ("/v1/tasks/", "/v1/memory/")
+            prefix = next((candidate for candidate in prefixes if self.path.startswith(candidate)), None)
+            if prefix is None:
                 raise GatewayError(404, "unknown_operation", "Unknown task endpoint.")
             name = self.path.removeprefix(prefix)
             result = self.server.gateway.call(principal, name, self._read_arguments())

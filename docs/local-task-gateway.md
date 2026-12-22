@@ -6,7 +6,7 @@
 python -m pip install ".[gateway]"
 ```
 
-两个入口使用同一任务数据库。示例将合成任务放在系统临时目录，真实任务库请显式指定仓库外的路径。调用者绑定一个项目，默认只读，读写授权需要显式开启。
+两个入口使用同一任务数据库。记忆网关额外使用只读证据库和独立的语义记忆库。示例将合成任务放在系统临时目录，真实数据库请显式指定仓库外的路径。调用者绑定一个项目，默认只读，记忆读取和任务写入都需要显式开启。
 
 创建时提供项目内唯一的 `request_id`。同一个调用者用原参数重试会拿回同一任务的最新快照。后续操作使用创建响应中的 `task_id`。这个 ID 可直接用于 MCP、HTTP 和本地任务 CLI。已存在的任务继续使用其原有 ID。
 
@@ -55,7 +55,15 @@ $ctmJob = Start-Job -ArgumentList $ctmExe, $ctmDemoDir -ScriptBlock {
 }
 ```
 
-服务只绑定 `127.0.0.1`，默认端口 `8765`。非浏览器客户端向 `http://127.0.0.1:8765/v1/tasks/<工具名>` 发送 UTF-8 JSON POST，使用 `Authorization: Bearer <令牌>`。URL 使用数字地址 `127.0.0.1`。HTTP 接口使用普通 JSON 请求，MCP 客户端使用前面的 stdio 配置。
+服务只绑定 `127.0.0.1`，默认端口 `8765`。非浏览器客户端向 `http://127.0.0.1:8765/v1/tasks/<工具名>` 或 `/v1/memory/<工具名>` 发送 UTF-8 JSON POST，使用 `Authorization: Bearer <令牌>`。URL 使用数字地址 `127.0.0.1`。HTTP 接口使用普通 JSON 请求，MCP 客户端使用前面的 stdio 配置。
+
+启用记忆网关时，把 `--evidence-db` 和 `--memory-db` 放在 `gateway` 后面。Hindsight 服务地址可以使用 `--hindsight-url` 或 `CONTINUUM_HINDSIGHT_URL`。MCP 实例还需要显式提供 `--allow-memory`、至少一个 `--memory-scope` 和至少一个 `--memory-purpose`。
+
+```powershell
+ctm gateway --db $ctmTasks --evidence-db $ctmEvidence --memory-db $ctmMemory `
+  --hindsight-url http://127.0.0.1:8888 mcp --project-id demo --actor memory-agent `
+  --allow-memory --memory-scope project:demo --memory-purpose qa
+```
 
 MCP 客户端的数据库路径设为 `Join-Path $ctmDemoDir "tasks.db"` 的结果。用 MCP 的 `create_task` 提交 `{"request_id":"demo-1","goal":"核对合成记录"}`，把响应里的 `task_id` 填入 `$ctmTaskId`。HTTP 服务就绪后在同一 PowerShell 读取交接。
 
@@ -78,6 +86,14 @@ Remove-Job -Job $ctmJob
 | `update_task` | `task_id`、`expected_revision`，提交字段改动或用 `reason` 记录决策 |
 | `transition_task` | `task_id`、`expected_revision`、`to_status`，可选 `reason`、`next_action`、`evidence_refs`。完成时填写 `verification` |
 | `handoff_task` | `task_id`，可选 `recent_limit`、`decision_limit`、`decisions_before_revision` |
+
+启用记忆权限后还会出现以下只读工具。
+
+| 工具 | 常用参数 |
+| --- | --- |
+| `search_messages` | `query`、`scope`、`source`、时间范围、`limit` |
+| `get_evidence` | `evidence_id`、可选 `version` 和 `scope` |
+| `recall_memory` | `query`、`purpose`、`scope`、`subject_id`、`as_of`、`limit`、`max_tokens` |
 
 1. 第一个客户端调用 `create_task`，将结果中的 `task_id` 交给接续人。用 `update_task` 记录进展和决策，用 `transition_task` 写入阻塞理由和下一步。
 2. 第二个客户端调用 `handoff_task`，查看任务、阻塞、下一步、近期事件和决策。以返回的 `task.revision` 作为写入时的 `expected_revision`。

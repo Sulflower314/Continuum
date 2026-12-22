@@ -8,6 +8,8 @@ Issue #3 已加入 Codex CLI 和 Claude Code 的本地 JSONL 会话解析与证�
 
 Issue #4 已实现独立的任务状态库。`TaskStore` 通过 SQLite 保存任务快照和追加式事件，写操作使用 `expected_revision` 做乐观并发控制，`get_handoff()` 返回有限的任务接续上下文。任务库只保存不透明的 `evidence_ref`，不复制证据正文。
 
+Issue #7 已加入独立的可审核语义记忆库。候选记忆经过单一提取队列、去重、冲突识别和人工审核后才进入 Hindsight。撤回会持久化 tombstone，阻止相同来源重新提取。详细流程见 [`docs/memory.md`](docs/memory.md)。
+
 Issue #6 已建立更多客户端和网页导出的覆盖矩阵。覆盖报告使用 `covered`、`partial` 和 `unavailable` 三种状态，本地 Codex CLI 与 Claude Code 适配器保留父消息和可选分支字段，外部来源只在官方资料和脱敏样本足够时升级状态。
 
 ## Windows 开发
@@ -61,5 +63,7 @@ ctm task --db .\tasks.db handoff task-1
 - AgentCast 负责执行调度，后续通过 `ctm` 或受控接口访问数据层。
 
 详细架构见 [`docs/architecture.md`](docs/architecture.md)。
+
+语义记忆的本地审核命令和网关权限见 [`docs/memory.md`](docs/memory.md)。真实 Hindsight 服务只在显式配置 `--hindsight-url` 后使用，离线验收结论见 [`docs/memory-evaluation.md`](docs/memory-evaluation.md)。
 
 本地 MCP 和 HTTP 网关的安装、客户端配置与接续示例见[本地任务网关](docs/local-task-gateway.md)。
