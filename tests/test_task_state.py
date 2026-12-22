@@ -100,29 +100,34 @@ class TaskStateTests(unittest.TestCase):
                 self.assertEqual(event.verification, "tests passed")
                 self.assertIs(store.get_handoff("t").to_dict()["events"][-1]["user_confirmed"], True)
 
-    def test_v1_events_do_not_infer_confirmation_from_reason(self) -> None:
+    def test_both_v1_schemas_upgrade_and_preserve_event_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "tasks.db"
-            with TaskStore(path) as store:
-                store.create_task("t", "p", "目标", actor="user")
-                store.update_task("t", actor="user", expected_revision=1, reason="user_confirmed")
-                db = store.connection
-                db.executescript("""
-                    ALTER TABLE task_events DROP COLUMN user_confirmed;
-                    PRAGMA user_version = 1;
-                """)
-            with TaskStore(path) as store:
-                old_event = store.list_events("t")[-1]
-                self.assertEqual(old_event.reason, "user_confirmed")
-                self.assertIsNone(old_event.user_confirmed)
-                store.transition_task(
-                    "t", "completed", actor="user", expected_revision=2,
-                    reason="ready", user_confirmed=True,
-                )
-            with TaskStore(path) as store:
-                handoff = store.get_handoff("t")
-                self.assertEqual(handoff.schema_version, 2)
-                self.assertIs(handoff.events[-1].user_confirmed, True)
+            for has_verification in (False, True):
+                with self.subTest(has_verification=has_verification):
+                    path = Path(temp) / f"tasks-{has_verification}.db"
+                    with TaskStore(path) as store:
+                        store.create_task("t", "p", "目标", actor="user")
+                        store.update_task("t", actor="user", expected_revision=1, reason="user_confirmed")
+                        db = store.connection
+                        db.execute("ALTER TABLE task_events DROP COLUMN user_confirmed")
+                        if not has_verification:
+                            db.execute("ALTER TABLE task_events DROP COLUMN verification")
+                        db.execute("PRAGMA user_version = 1")
+                    with TaskStore(path) as store:
+                        old_event = store.list_events("t")[-1]
+                        self.assertEqual(old_event.reason, "user_confirmed")
+                        self.assertIsNone(old_event.user_confirmed)
+                        self.assertIsNone(old_event.verification)
+                        store.transition_task(
+                            "t", "completed", actor="user", expected_revision=2,
+                            reason="ready", verification="测试通过", user_confirmed=True,
+                        )
+                    with TaskStore(path) as store:
+                        handoff = store.get_handoff("t")
+                        self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 2)
+                        self.assertEqual(handoff.schema_version, 2)
+                        self.assertIs(handoff.events[-1].user_confirmed, True)
+                        self.assertEqual(handoff.events[-1].verification, "测试通过")
 
     def test_revision_conflict_does_not_change_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

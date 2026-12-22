@@ -193,8 +193,11 @@ class TaskStore:
                 ON task_events(task_id, revision);
             """
         )
-        # 旧事件没有独立的确认标记。保留 NULL，不能根据自由文本推断用户确认。
-        if "user_confirmed" not in {row[1] for row in db.execute("PRAGMA table_info(task_events)")}:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(task_events)")}
+        if "verification" not in columns:
+            db.execute("ALTER TABLE task_events ADD COLUMN verification TEXT")
+        # 旧事件可能没有独立的确认标记。保留 NULL，不从自由文本推断。
+        if "user_confirmed" not in columns:
             db.execute(
                 "ALTER TABLE task_events ADD COLUMN user_confirmed INTEGER "
                 "CHECK (user_confirmed IN (0, 1))"
