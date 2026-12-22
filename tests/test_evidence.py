@@ -114,8 +114,10 @@ class EvidenceImportTests(unittest.TestCase):
             with patch.object(EvidenceStore, "archive_record", side_effect=OSError("模拟归档失败")):
                 with self.assertRaises(OSError):
                     import_jsonl(input_path, archive, database)
+            with EvidenceStore(database, archive) as store:
+                self.assertEqual(store.count_messages(), 0)
             report = import_jsonl(input_path, archive, database)
-            self.assertEqual(report.messages_imported, 1)
+            self.assertEqual(report.messages_imported, 2)
             archive_files = list(archive.glob("*.jsonl"))
             self.assertEqual(len(archive_files), 1)
             self.assertEqual(len(archive_files[0].read_text(encoding="utf-8").splitlines()), 2)
@@ -443,6 +445,57 @@ class SourceHistoryTests(unittest.TestCase):
         self.write_rows(("m", "甲"), ("m", "甲"))
         self.assertEqual(self.run_import().messages_imported, 1)
         self.assert_history("甲", "乙", "甲")
+
+    def test_removing_old_rows_does_not_create_versions_or_consume_new_edits(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "乙"), ("m", "丙"), ("m", "丁"))
+        self.run_import()
+        self.write_rows(("m", "乙"), ("m", "丁"))
+        report = self.run_import()
+        self.assertEqual((report.messages_imported, report.duplicates), (0, 2))
+        self.assert_history("甲", "乙", "丙", "丁")
+        self.write_rows(("m", "乙"))
+        self.assertEqual(self.run_import().messages_imported, 1)
+        self.assert_history("甲", "乙", "丙", "丁", "乙")
+        self.write_rows(("m", "乙"), ("m", "甲"))
+        self.assertEqual(self.run_import().messages_imported, 1)
+        self.assert_history("甲", "乙", "丙", "丁", "乙", "甲")
+
+    def test_removing_old_rows_can_resume_after_checkpoint_failure(self) -> None:
+        self.write_rows(("m", "甲"), ("m", "乙"), ("m", "丙"), ("m", "丁"))
+        self.run_import()
+        self.write_rows(("m", "乙"), ("m", "丁"))
+        save = EvidenceStore.set_checkpoint
+
+        def interrupted(store, key, offset, line, *args):
+            if line == 2:
+                raise OSError("模拟写检查点前中断")
+            save(store, key, offset, line, *args)
+
+        with patch.object(EvidenceStore, "set_checkpoint", interrupted):
+            with self.assertRaises(OSError):
+                self.run_import()
+        report = self.run_import()
+        self.assertEqual((report.messages_seen, report.messages_imported, report.duplicates), (1, 0, 1))
+        self.assert_history("甲", "乙", "丙", "丁")
+
+    def test_checkpoint_failure_rolls_back_new_index_version(self) -> None:
+        self.write_rows(("m", "甲"))
+        self.run_import()
+        self.write_rows(("m", "甲"), ("m", "乙"))
+
+        with patch.object(EvidenceStore, "set_checkpoint", side_effect=OSError("模拟写检查点失败")):
+            with self.assertRaises(OSError):
+                self.run_import()
+        self.assert_history("甲")
+        report = self.run_import()
+        self.assertEqual((report.messages_seen, report.messages_imported), (1, 1))
+        self.assert_history("甲", "乙")
+        records = [
+            json.loads(line)["content"]
+            for path in self.archive.glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(records, ["甲", "乙"])
 
     def test_resume_moved_history_after_checkpoint_failure(self) -> None:
         history = [("m", "甲"), ("m", "乙")]

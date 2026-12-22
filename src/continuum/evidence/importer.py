@@ -168,8 +168,8 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                     raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
                 record_hash = hashlib.sha256(json.dumps({"evidence_id": record.evidence_id, "record": item}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
                 position, replay = store.match_source_record(checkpoint_key, record.evidence_id, record_hash)
-                is_new, is_duplicate = (False, True) if replay else store.save_message(record)
                 store.archive_record(record, record_hash)
+                is_new, is_duplicate = (False, True) if replay else store.save_message(record, commit=False)
                 store.mark_source_record(
                     checkpoint_key, record, record_hash, position, handle.tell() - len(raw_line), replay,
                 )
@@ -184,7 +184,7 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                     handle.seek(last["byte_offset"])
                     item = json.loads(handle.readline().decode("utf-8"))
                     record = _make_record(item, path, source_name, last["line_number"], imported_at)
-                    if store.save_message(record)[0]:
+                    if store.save_message(record, commit=False)[0]:
                         messages_imported += 1
                         if last["line_number"] > start_line:
                             duplicates -= 1

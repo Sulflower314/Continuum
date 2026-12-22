@@ -125,6 +125,8 @@ class EvidenceStore:
             );
             CREATE INDEX IF NOT EXISTS source_sequence_scan
                 ON source_sequence (checkpoint_key, pending, evidence_id, position);
+            CREATE INDEX IF NOT EXISTS source_sequence_match
+                ON source_sequence (checkpoint_key, evidence_id, pending, record_hash, position);
             CREATE TABLE IF NOT EXISTS import_checkpoints (
                 source_path TEXT PRIMARY KEY,
                 byte_offset INTEGER NOT NULL,
@@ -255,17 +257,20 @@ class EvidenceStore:
         if last is not None and last["record_hash"] == digest:
             return last["position"], True
         position = last["position"] + 1 if last is not None else 1
+        # 重导可能删掉了更早的记录。向前匹配尚未处理的旧序列。
         old = db.execute(
-            "SELECT record_hash FROM source_sequence "
-            "WHERE checkpoint_key = ? AND evidence_id = ? AND position = ?",
-            (key, evidence_id, position),
+            "SELECT position FROM source_sequence "
+            "WHERE checkpoint_key = ? AND evidence_id = ? AND pending = 1 "
+            "AND record_hash = ? AND position >= ? ORDER BY position LIMIT 1",
+            (key, evidence_id, digest, position),
         ).fetchone()
-        return position, old is not None and old["record_hash"] == digest
+        if old is not None:
+            return old["position"], True
+        return position, False
 
     def mark_source_record(
         self, key: str, record: MessageRecord, digest: str, position: int, offset: int, replay: bool,
     ) -> None:
-        # 只复用共同前缀。首次不同之后的旧尾部不能掩盖后续回改。
         db = self._db()
         if not replay:
             db.execute(
@@ -273,6 +278,11 @@ class EvidenceStore:
                 (key, record.evidence_id),
             )
         else:
+            db.execute(
+                "DELETE FROM source_sequence WHERE checkpoint_key = ? AND pending = 1 "
+                "AND evidence_id = ? AND position < ?",
+                (key, record.evidence_id, position),
+            )
             # 只更新当前定位信息，历史版本保留首次导入时的行号。
             db.execute(
                 "UPDATE messages SET line_number = ? "
@@ -290,22 +300,31 @@ class EvidenceStore:
         # 由 set_checkpoint 提交，保证中断重试从同一个位置开始。
 
     def shortened_sequences(self, key: str) -> list[sqlite3.Row]:
-        """新序列是旧序列的严格前缀时，最后一条保留的原文重新成为当前版本。"""
-        # 从未消费的旧尾部查找前一项，避免正常追加时遍历整个已匹配序列。
+        """旧版本尾部被删减时，恢复最后一条仍在来源中的版本。"""
+        # 先查未匹配的尾部，正常追加时不需要遍历已匹配的版本。
         return self._db().execute(
             """
-            SELECT current.line_number, current.byte_offset FROM source_sequence AS old
-            CROSS JOIN source_sequence AS current ON current.checkpoint_key = old.checkpoint_key
-                AND current.evidence_id = old.evidence_id AND current.position = old.position - 1
-            WHERE old.checkpoint_key = ? AND old.pending = 1 AND current.pending = 0
+            WITH tails AS (
+                SELECT evidence_id, MIN(position) AS position FROM source_sequence
+                WHERE checkpoint_key = ? AND pending = 1 GROUP BY evidence_id
+            )
+            SELECT current.line_number, current.byte_offset FROM tails
+            CROSS JOIN source_sequence AS current ON current.checkpoint_key = ?
+                AND current.evidence_id = tails.evidence_id AND current.pending = 0
+                AND current.position = (
+                    SELECT MAX(position) FROM source_sequence
+                    WHERE checkpoint_key = current.checkpoint_key
+                        AND evidence_id = current.evidence_id AND pending = 0
+                )
+            WHERE current.position < tails.position
             """,
-            (key,),
+            (key, key),
         ).fetchall()
 
     def finish_rescan(self, key: str) -> None:
         self._db().execute("DELETE FROM source_sequence WHERE checkpoint_key = ? AND pending = 1", (key,))
 
-    def save_message(self, record: MessageRecord) -> tuple[bool, bool]:
+    def save_message(self, record: MessageRecord, *, commit: bool = True) -> tuple[bool, bool]:
         db = self._db()
         existing = db.execute("SELECT * FROM messages WHERE evidence_id = ?", (record.evidence_id,)).fetchone()
         if existing is None:
@@ -335,7 +354,8 @@ class EvidenceStore:
                 """,
                 (record.source, record.account, record.workspace, record.session_id, record.imported_at, record.imported_at),
             )
-            db.commit()
+            if commit:
+                db.commit()
             return True, False
         same_metadata = (
             existing["role"] == record.role
@@ -366,7 +386,8 @@ class EvidenceStore:
              record.message_time_precision, record.source_path, record.line_number, record.imported_at, cursor.lastrowid,
              record.evidence_id),
         )
-        db.commit()
+        if commit:
+            db.commit()
         return True, False
 
     def _insert_version(self, record: MessageRecord, version: int) -> None:
