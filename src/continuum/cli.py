@@ -90,6 +90,16 @@ def build_parser() -> argparse.ArgumentParser:
     reopen.add_argument("--actor", required=True)
     reopen.add_argument("--reason", required=True)
     reopen.add_argument("--evidence-ref", action="append", default=[])
+    gateway = task_parser.add_parser("gateway", help="启动本地任务网关。")
+    gateway.add_argument("--db", type=Path, default=_default_task_database(), help="任务数据库路径。")
+    transports = gateway.add_subparsers(dest="transport", required=True)
+    mcp = transports.add_parser("mcp", help="通过 stdio 提供 MCP 任务工具。")
+    mcp.add_argument("--actor", required=True, help="记录在任务事件里的调用者。")
+    mcp.add_argument("--project-id", required=True, help="此实例可访问的项目。")
+    mcp.add_argument("--allow-write", action="store_true", help="授权此实例修改任务。")
+    http = transports.add_parser("http", help="在 127.0.0.1 上提供 JSON 任务接口。")
+    http.add_argument("--callers", type=Path, required=True, help="调用者及其令牌环境变量的 JSON 配置。")
+    http.add_argument("--port", type=int, default=8765, help="本机端口，0 表示自动分配。")
     return parser
 
 
@@ -98,6 +108,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     if arguments.command == "task":
         return _run_task_command(arguments)
+    if arguments.command == "gateway":
+        from .gateway.command import run_gateway
+
+        return run_gateway(arguments)
     return 0
 
 

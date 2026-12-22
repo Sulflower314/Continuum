@@ -91,6 +91,7 @@ class Handoff:
     events: tuple[TaskEvent, ...]
     decisions: tuple[TaskEvent, ...]
     has_more_events: bool
+    next_decisions_before_revision: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,4 +100,5 @@ class Handoff:
             "events": [event.to_dict() for event in self.events],
             "decisions": [event.to_dict() for event in self.decisions],
             "has_more_events": self.has_more_events,
+            "next_decisions_before_revision": self.next_decisions_before_revision,
         }
