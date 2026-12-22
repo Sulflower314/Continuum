@@ -12,7 +12,7 @@ Issue #7 已加入独立的可审核语义记忆库。候选记忆经过单一�
 
 Issue #6 已建立更多客户端和网页导出的覆盖矩阵。覆盖报告使用 `covered`、`partial` 和 `unavailable` 三种状态，本地 Codex CLI 与 Claude Code 适配器保留父消息和可选分支字段，外部来源只在官方资料和脱敏样本足够时升级状态。
 
-Issue #8 提供可重建的 Obsidian 任务首页、项目快照和任务详情页。生成器只读取任务状态层，证据只展示不透明的原始 ID，不读取或复制证据正文。覆盖报告、记忆卡片和审核队列依赖后续数据层，在数据源与审核接口就绪前不生成占位页面。
+Issue #8 提供可重建的 Obsidian 任务首页、项目快照、任务详情页、来源覆盖报告、语义记忆卡片和记忆审核队列。任务证据只展示不透明的原始 ID，不读取或复制证据正文。语义记忆视图只读取已经存在的本地记忆库，记忆库尚未建立时跳过这些视图，不生成占位页面。
 
 ## Windows 开发
 
@@ -40,9 +40,10 @@ Obsidian 视图通过 `ctm obsidian task-home` 生成。请分别配置生成目
 ```powershell
 ctm obsidian task-home --db .\tasks.db --generated-dir D:\Notes\ContinuumGenerated --handwritten-dir D:\Notes\ContinuumManual --project-id demo
 ctm obsidian task-home --db .\tasks.db --generated-dir D:\Notes\ContinuumGenerated --project-id demo --dry-run --json
+ctm obsidian task-home --db .\tasks.db --memory-db D:\ContinuumData\memory.db --generated-dir D:\Notes\ContinuumGenerated --scope all
 ```
 
-首页列出各项目快照入口、阻塞信息、下一步行动和状态分组。项目快照页展示任务统计、进行中任务、阻塞项、下一步及任务链接；任务详情页提供原样证据 ID 和证据引用区。生成器在覆盖或清理前复核文件的原始字节，检测到手写修改时保留文件。相同任务快照重复生成的字节保持一致，每个文件通过临时文件和原子替换更新，失败后可直接重试。
+首页列出各项目快照入口、阻塞信息、下一步行动、状态分组和来源覆盖报告。项目快照页展示任务统计、进行中任务、阻塞项、下一步及任务链接；任务详情页提供原样证据 ID 和证据引用区。记忆卡片显示审核状态、事实内容、scope、版本和证据 ID；审核队列给出当前 revision 和 `ctm memory review` 命令示例。生成器在覆盖或清理前复核文件的原始字节，检测到手写修改时保留文件。相同任务快照重复生成的字节保持一致，每个文件通过临时文件和原子替换更新，失败后可直接重试。
 
 同一生成目录一次只允许一个同步。若同步锁已被占用，请等待当前同步结束后重试。生成器在 `.continuum-task-home.lock` 上持有系统文件锁，进程结束时自动释放。预览模式不会创建或获取此锁。
 

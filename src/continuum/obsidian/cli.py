@@ -49,6 +49,18 @@ def default_repository_root() -> Path | None:
     return Path(configured) if configured else None
 
 
+def default_memory_database_path() -> Path:
+    """返回语义记忆库默认路径。"""
+
+    configured = os.environ.get("CONTINUUM_MEMORY_DB")
+    if configured:
+        return Path(configured)
+    data_dir = os.environ.get("CONTINUUM_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "memory.db"
+    return Path.home() / ".continuum" / "memory.db"
+
+
 def add_obsidian_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
     """向主 CLI 注册 Obsidian 子命令。"""
 
@@ -80,6 +92,12 @@ def add_obsidian_parser(subparsers: argparse._SubParsersAction) -> argparse.Argu
         type=Path,
         default=default_repository_root(),
         help="源码仓库根目录。generated_dir 不能与它重合、位于其中或包含它；默认同时保护当前 Continuum 源码仓库。",
+    )
+    task_home.add_argument(
+        "--memory-db",
+        type=Path,
+        default=default_memory_database_path(),
+        help="语义记忆数据库路径。数据库存在时生成记忆卡片和审核队列，不存在时跳过这些视图。",
     )
     task_home.add_argument(
         "--project-id",
@@ -122,6 +140,7 @@ def run_obsidian_command(arguments: argparse.Namespace) -> int:
             arguments.generated_dir,
             handwritten_dir=arguments.handwritten_dir,
             repository_root=arguments.repository_root,
+            memory_database=arguments.memory_db,
             project_ids=project_ids,
             scope=scope,
             generated_at=arguments.generated_at,

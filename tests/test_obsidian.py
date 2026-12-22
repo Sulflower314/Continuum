@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import continuum.obsidian.home as task_home_module
 from continuum.cli import main
+from continuum.memory import FakeMemoryBackend, MemoryStore
+from continuum.memory.queue import ExtractionQueue
 from continuum.obsidian import (
     HOME_FILENAME,
     ExportScope,
@@ -431,7 +433,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
 
         self.assertTrue(report.changed)
-        self.assertEqual(report.written_files, 1)
+        self.assertEqual(report.written_files, 2)
         self.assertEqual(report.task_count, 0)
         self.assertEqual(report.detail_count, 0)
         self.assertEqual(report.project_count, 0)
@@ -446,7 +448,14 @@ class GenerateTaskHomeTests(unittest.TestCase):
             {status.value: 0 for status in TaskStatus},
         )
         home = replay_bytes(report.home_path).decode("utf-8")
-        self.assertEqual(home, render_task_home([], generated_at=GENERATED_AT))
+        self.assertEqual(
+            home,
+            render_task_home(
+                [],
+                generated_at=GENERATED_AT,
+                view_links=("[[覆盖报告|来源覆盖报告]]",),
+            ),
+        )
         self.assertNotIn("\r", home)
 
     def test_database_handoffs_render_fields_events_decisions_without_evidence_body(self) -> None:
@@ -547,7 +556,14 @@ class GenerateTaskHomeTests(unittest.TestCase):
             "[[任务/项目甲/任务一|任务一]]",
         ):
             self.assertIn(expected, home)
-        self.assertEqual(home, render_task_home(expected_handoffs, generated_at=GENERATED_AT))
+        self.assertEqual(
+            home,
+            render_task_home(
+                expected_handoffs,
+                generated_at=GENERATED_AT,
+                view_links=("[[覆盖报告|来源覆盖报告]]",),
+            ),
+        )
         detail_one = (self.vault / "任务" / "项目甲" / "任务一.md").read_text("utf-8")
         self.assertIn("# 任务：任务一", detail_one)
         self.assertIn("等待第三方接口", detail_one)
@@ -557,6 +573,57 @@ class GenerateTaskHomeTests(unittest.TestCase):
         for detail in self.vault.rglob("*.md"):
             self.assertNotIn("绝密证据正文不应出现在视图中", detail.read_text("utf-8"))
         self.assertEqual(hashlib.sha256(self.database.read_bytes()).hexdigest(), before_hash)
+
+    def test_coverage_and_memory_views_use_read_only_scoped_data(self) -> None:
+        self.create_task("任务-甲", project_id="项目甲", goal="生成数据视图")
+        memory_database = self.root / "memory.db"
+        with MemoryStore(memory_database) as store:
+            for project_id, value in (("项目甲", "Python"), ("项目乙", "Rust")):
+                candidate_id = store.enqueue_candidate(
+                    content=f"我正在使用 {value}",
+                    subject="language",
+                    predicate="uses",
+                    value=value,
+                    kind="preference",
+                    scope=f"project:{project_id}",
+                    sensitivity="normal",
+                    confidence=0.9,
+                    valid_from=None,
+                    valid_to=None,
+                    evidence_ids=[f"evidence-{project_id}"],
+                    evidence_versions=[1],
+                    source_role="user",
+                )
+                self.assertIsNotNone(candidate_id)
+                self.assertIsNotNone(ExtractionQueue(store, FakeMemoryBackend()).process_one())
+        before_hash = hashlib.sha256(memory_database.read_bytes()).hexdigest()
+
+        report = generate_task_home(
+            self.database,
+            self.vault,
+            memory_database=memory_database,
+            project_ids={"项目甲"},
+            generated_at=GENERATED_AT,
+        )
+
+        self.assertTrue(report.memory_ready)
+        self.assertEqual(report.coverage_entry_count, 11)
+        self.assertEqual(report.memory_card_count, 1)
+        self.assertEqual(report.review_count, 1)
+        self.assertTrue((self.vault / "覆盖报告.md").is_file())
+        self.assertTrue((self.vault / "记忆审核队列.md").is_file())
+        memory_pages = list((self.vault / "记忆").glob("*.md"))
+        self.assertEqual(len(memory_pages), 1)
+        home = (self.vault / HOME_FILENAME).read_text(encoding="utf-8")
+        card = memory_pages[0].read_text(encoding="utf-8")
+        queue = (self.vault / "记忆审核队列.md").read_text(encoding="utf-8")
+        self.assertIn("[[覆盖报告|来源覆盖报告]]", home)
+        self.assertIn("[[记忆审核队列|记忆审核队列]]", home)
+        self.assertIn("我正在使用 Python", card)
+        self.assertIn("evidence-项目甲", card)
+        self.assertIn("ctm memory review", queue)
+        self.assertNotIn("Rust", "\n".join(path.read_text(encoding="utf-8") for path in self.vault.rglob("*.md")))
+        self.assertEqual(hashlib.sha256(memory_database.read_bytes()).hexdigest(), before_hash)
 
     def test_repeated_generation_is_byte_identical_and_can_rebuild(self) -> None:
         self.create_task("task-1", goal="重复生成测试", next_action="继续保持确定性")
@@ -577,7 +644,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
 
         self.assertTrue(first.changed)
-        self.assertEqual(first.written_files, 3)
+        self.assertEqual(first.written_files, 4)
         self.assertFalse(second.changed)
         self.assertEqual(second.written_files, 0)
         self.assertEqual(replay_bytes(second.home_path), first_home)
@@ -833,10 +900,13 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
         self.assertEqual(default_report.task_count, 0)
         self.assertEqual(default_report.project_count, 0)
-        self.assertEqual(default_report.written_files, 1)
+        self.assertEqual(default_report.written_files, 2)
         self.assertEqual(default_report.scope["project_ids"], [])
         self.assertEqual(default_report.scope["matched_project_ids"], [])
-        self.assertEqual([path.name for path in default_vault.glob("*.md")], [HOME_FILENAME])
+        self.assertEqual(
+            {path.name for path in default_vault.glob("*.md")},
+            {HOME_FILENAME, "覆盖报告.md"},
+        )
 
         scoped_vault = self.root / "vault-scoped"
         scoped_report = generate_task_home(
@@ -1333,15 +1403,17 @@ class GenerateTaskHomeTests(unittest.TestCase):
             relative_files,
             {
                 HOME_FILENAME,
+                "覆盖报告.md",
                 "项目/项目甲.md",
                 "任务/项目甲/任务-甲.md",
             },
         )
-        self.assertFalse(any("覆盖报告" in name or "记忆卡片" in name or "审核队列" in name for name in relative_files))
+        self.assertFalse(any("记忆" in name or "审核队列" in name for name in relative_files))
         for path in generated.rglob("*.md"):
             text = path.read_text(encoding="utf-8")
-            self.assertIn("ev:raw|id#001", text)
-            self.assertIn("证据引用", text)
+            if path.name != "覆盖报告.md":
+                self.assertIn("ev:raw|id#001", text)
+                self.assertIn("证据引用", text)
             self.assertNotIn("绝密证据正文不得进入任何视图", text)
 
     def load_handoffs(self) -> list[Handoff]:
@@ -1393,7 +1465,7 @@ class TaskHomeCliTests(unittest.TestCase):
         self.assertEqual(report["task_count"], 1)
         self.assertEqual(report["project_count"], 1)
         self.assertTrue(report["changed"])
-        self.assertEqual(report["written_files"], 3)
+        self.assertEqual(report["written_files"], 4)
         self.assertEqual(
             report["scope"]["project_ids"],
             ["项目甲"],

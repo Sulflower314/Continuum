@@ -18,19 +18,26 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..memory import MemoryStatus, MemoryStore, SemanticMemory
+from ..memory.store import MemoryStoreError
+from ..sessions.coverage import CoverageReport, CoverageStatus, default_coverage_report
 from ..tasks import Handoff, Task, TaskEvent, TaskStatus, TaskStore, TaskStoreError
 
 
 HOME_FILENAME = "00 首页.md"
+_COVERAGE_FILENAME = "覆盖报告.md"
+_MEMORY_REVIEW_FILENAME = "记忆审核队列.md"
 _LOCK_FILENAME = ".continuum-task-home.lock"
 _TASK_DIR_NAME = "任务"
 _PROJECT_DIR_NAME = "项目"
+_MEMORY_DIR_NAME = "记忆"
 _APPLICATION_ID = 0x43544D54
+_MEMORY_APPLICATION_ID = 0x43544D4D
 _RECENT_EVENT_LIMIT = 20
 _EMPTY_SNAPSHOT_TIME = "1970-01-01T00:00:00+00:00"
 _UTC_MAX = datetime.max.replace(tzinfo=timezone.utc)
 _MARKER_PATTERN = re.compile(
-    rb"^<!-- continuum:(task-home|task-page|project-page):v1 sha256=([0-9a-f]{64}) -->$"
+    rb"^<!-- continuum:(task-home|task-page|project-page|coverage-page|memory-card|memory-review):v1 sha256=([0-9a-f]{64}) -->$"
 )
 _MARKDOWN_ESCAPE_PATTERN = re.compile(r"([\\`*{}\[\]<>#|!~%^])")
 _UNDERSCORE_BOUNDARY_PATTERN = re.compile(r"(?<!\w)_|_(?!\w)")
@@ -42,6 +49,14 @@ _STATUS_LABELS = {
     TaskStatus.NEEDS_USER.value: "等待用户",
     TaskStatus.COMPLETED.value: "已完成",
     TaskStatus.CANCELLED.value: "已取消",
+}
+_MEMORY_STATUS_LABELS = {
+    MemoryStatus.PENDING.value: "待审核",
+    MemoryStatus.APPROVED.value: "已批准",
+    MemoryStatus.DISPUTED.value: "有争议",
+    MemoryStatus.REJECTED.value: "已拒绝",
+    MemoryStatus.SUPERSEDED.value: "已被替代",
+    MemoryStatus.RETRACTED.value: "已撤回",
 }
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -108,6 +123,11 @@ class TaskHomeReport:
     decision_count: int
     generated_at: str
     scope: dict[str, object]
+    coverage_entry_count: int
+    memory_database: Path | None
+    memory_ready: bool
+    memory_card_count: int
+    review_count: int
     changed: bool
     written_files: int
     removed_files: int
@@ -136,6 +156,11 @@ class TaskHomeReport:
             "decision_count": self.decision_count,
             "generated_at": self.generated_at,
             "scope": dict(self.scope),
+            "coverage_entry_count": self.coverage_entry_count,
+            "memory_database": str(self.memory_database) if self.memory_database is not None else None,
+            "memory_ready": self.memory_ready,
+            "memory_card_count": self.memory_card_count,
+            "review_count": self.review_count,
             "changed": self.changed,
             "written_files": self.written_files,
             "removed_files": self.removed_files,
@@ -155,6 +180,33 @@ class _ReadOnlyTaskStore(TaskStore):
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA query_only = ON")
         except sqlite3.Error:
+            self.close()
+            raise
+
+
+class _ReadOnlyMemoryStore(MemoryStore):
+    """复用 MemoryStore 的读取逻辑，但不创建、迁移或修改记忆库。"""
+
+    def open(self) -> None:
+        if self.connection is not None:
+            return
+        uri = self.database.resolve().as_uri() + "?mode=ro"
+        try:
+            self.connection = sqlite3.connect(uri, uri=True, timeout=5)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA query_only = ON")
+            application_id = int(self.connection.execute("PRAGMA application_id").fetchone()[0])
+            if application_id != _MEMORY_APPLICATION_ID:
+                raise MemoryStoreError("数据库不是 Continuum 语义记忆库")
+            tables = {
+                row[0]
+                for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if not {"memories", "memory_evidence", "memory_reviews"}.issubset(tables):
+                raise MemoryStoreError("语义记忆库缺少必要的数据表")
+        except (sqlite3.Error, MemoryStoreError):
             self.close()
             raise
 
@@ -184,11 +236,12 @@ def render_task_home(
     handoffs: Iterable[Handoff],
     *,
     generated_at: str | datetime | None = None,
+    view_links: Iterable[str] = (),
 ) -> str:
     """把任务接续快照渲染为确定性的任务首页 Markdown。"""
 
     prepared = _prepare_handoffs(handoffs)
-    return _render_task_home_prepared(prepared, generated_at)
+    return _render_task_home_prepared(prepared, generated_at, view_links=view_links)
 
 
 def render_project_snapshot(
@@ -209,6 +262,147 @@ def render_project_snapshot(
     return _render_project_snapshot_prepared(project_id, prepared, generated_at)
 
 
+def render_coverage_report(report: CoverageReport | None = None) -> str:
+    """把来源覆盖报告渲染为确定性的 Obsidian 页面。"""
+
+    report = report or default_coverage_report()
+    counts = {status.value: 0 for status in CoverageStatus}
+    for entry in report.entries:
+        counts[entry.status.value] = counts.get(entry.status.value, 0) + 1
+    lines = [
+        "# 来源覆盖报告",
+        "",
+        "> 本页由 Continuum 根据当前覆盖矩阵自动生成，重新生成时会覆盖。",
+        "",
+        f"- 来源总数：{len(report.entries)}",
+        f"- covered：{counts.get('covered', 0)}",
+        f"- partial：{counts.get('partial', 0)}",
+        f"- unavailable：{counts.get('unavailable', 0)}",
+        "",
+        "| 来源 | 状态 | 账号类型 | 获取方式 | 时间粒度 | 角色与分支 | 增量方式 | 证据 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in report.entries:
+        evidence = _escape_inline(entry.evidence)
+        if entry.source_url:
+            evidence = f"[{evidence}]({entry.source_url})"
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    _escape_inline(entry.source),
+                    _escape_inline(entry.status.value),
+                    _escape_inline(entry.account_type),
+                    _escape_inline(entry.acquisition),
+                    _escape_inline(entry.time_granularity),
+                    _escape_inline(entry.role_and_branch),
+                    _escape_inline(entry.incremental),
+                    evidence,
+                )
+            )
+            + " |"
+        )
+        if entry.notes:
+            lines.append(f"- {_escape_inline(entry.source)}：{_escape_inline(entry.notes)}")
+    return _wrap_generated("coverage-page", "\n".join(lines).rstrip() + "\n")
+
+
+def render_memory_card(memory: SemanticMemory, reviews: Iterable[Mapping[str, object]] = ()) -> str:
+    """把一条语义记忆和审核历史渲染为可回查的记忆卡片。"""
+
+    status = memory.status.value
+    lines = [
+        f"# 记忆：{_escape_inline(memory.memory_id)}",
+        "",
+        "> 本页由 Continuum 根据本地语义记忆库自动生成，重新生成时会覆盖。",
+        "",
+        f"- memory_id：{_escape_inline(memory.memory_id)}",
+        f"- status：{_escape_inline(status)}（{_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}）",
+        f"- revision：{memory.revision}",
+        f"- scope：{_escape_inline(memory.scope)}",
+        f"- sensitivity：{_escape_inline(memory.sensitivity)}",
+        f"- confidence：{memory.confidence}",
+        f"- subject：{_escape_inline(memory.subject)}",
+        f"- predicate：{_escape_inline(memory.predicate)}",
+        f"- value：{_escape_inline(memory.value)}",
+        f"- kind：{_escape_inline(memory.kind)}",
+        f"- valid_from：{_escape_inline(memory.valid_from) if memory.valid_from else '未指定'}",
+        f"- valid_to：{_escape_inline(memory.valid_to) if memory.valid_to else '未指定'}",
+        f"- created_at：{_escape_inline(memory.created_at)}",
+        f"- updated_at：{_escape_inline(memory.updated_at)}",
+        f"- Hindsight 引用：{_escape_inline(memory.hindsight_ref) if memory.hindsight_ref else '未同步'}",
+        "",
+        "## 事实内容",
+        "",
+        _escape_inline(memory.content),
+        "",
+        "## 证据引用",
+        "",
+    ]
+    if memory.evidence_ids:
+        lines.extend(
+            f"- {_escape_inline(evidence_id)}（version {version}）"
+            for evidence_id, version in zip(memory.evidence_ids, memory.evidence_versions)
+        )
+    else:
+        lines.append("- 无")
+    if memory.review_reason:
+        lines.extend(["", "## 最近审核理由", "", _escape_inline(memory.review_reason)])
+    review_rows = list(reviews)
+    lines.extend(["", "## 审核历史", ""])
+    if not review_rows:
+        lines.append("- 无")
+    else:
+        for review in review_rows:
+            lines.append(
+                f"- {_escape_inline(str(review.get('created_at', '')))} · "
+                f"{_escape_inline(str(review.get('action', '')))} · "
+                f"actor {_escape_inline(str(review.get('actor', '')))} · "
+                f"revision {review.get('result_revision', '')} · "
+                f"{_escape_inline(str(review.get('reason') or '无理由'))}"
+            )
+    lines.extend(["", "## 导航", "", f"- [[{HOME_FILENAME[:-3]}|返回任务首页]]", ""])
+    return _wrap_generated("memory-card", "\n".join(lines).rstrip() + "\n")
+
+
+def render_memory_review_queue(memories: Iterable[SemanticMemory]) -> str:
+    """把待审核和有争议的语义记忆渲染为审核入口。"""
+
+    prepared = sorted(memories, key=lambda memory: (memory.scope, memory.created_at, memory.memory_id))
+    lines = [
+        "# 记忆审核队列",
+        "",
+        "> 本页列出待审核和有争议的语义记忆。审核结果必须通过 `ctm memory review` 或受控审核接口写回记忆库。",
+        "",
+        f"- 待处理数量：{len(prepared)}",
+        "",
+    ]
+    if not prepared:
+        lines.append("- 当前没有待审核记忆")
+    else:
+        for memory in prepared:
+            status = memory.status.value
+            lines.extend(
+                [
+                    f"## {_memory_link(memory)}",
+                    "",
+                    f"- status：{_escape_inline(status)}（{_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}）",
+                    f"- memory_id：{_escape_inline(memory.memory_id)}",
+                    f"- revision：{memory.revision}",
+                    f"- scope：{_escape_inline(memory.scope)}",
+                    f"- content：{_escape_inline(memory.content)}",
+                    f"- evidence：{', '.join(_escape_inline(item) for item in memory.evidence_ids) or '无'}",
+                    "",
+                    "审核命令示例：",
+                    "",
+                    f"    ctm memory review {memory.memory_id} --action approve --expected-revision {memory.revision} --actor YOUR_NAME --reason \"审核理由\"",
+                    "",
+                ]
+            )
+    lines.extend(["", "## 导航", "", f"- [[{HOME_FILENAME[:-3]}|返回任务首页]]", ""])
+    return _wrap_generated("memory-review", "\n".join(lines).rstrip() + "\n")
+
+
 def generate_task_home(
     database_path: Path | str,
     generated_dir: Path | str | None = None,
@@ -218,6 +412,7 @@ def generate_task_home(
     project_ids: Iterable[str] | str | None = None,
     scope: ExportScope | Mapping[str, object] | Iterable[str] | str | None = None,
     vault_dir: Path | str | None = None,
+    memory_database: Path | str | None = None,
     generated_at: str | datetime | None = None,
     dry_run: bool = False,
 ) -> TaskHomeReport:
@@ -249,7 +444,15 @@ def generate_task_home(
     matched_projects = tuple(grouped)
     scope_report = normalized_scope.to_dict(matched_projects)
 
-    # 覆盖报告、记忆卡片和审核队列需要各自的数据源与审核接口；本层不根据任务字段推断这些内容。
+    coverage = default_coverage_report()
+    memory_path = _resolve_optional_memory_database(memory_database)
+    memories: list[SemanticMemory] = []
+    memory_reviews: dict[str, list[dict[str, object]]] = {}
+    memory_ready = False
+    if memory_path is not None and memory_path.exists():
+        memories, memory_reviews = _load_visible_memory_views(memory_path, normalized_scope)
+        memory_ready = True
+
     planned: list[tuple[Path, bytes, str]] = []
     seen_targets: dict[str, Path] = {}
     for handoff in prepared:
@@ -264,9 +467,34 @@ def generate_task_home(
         page = _render_project_snapshot_prepared(project_id, group, timestamp)
         planned.append((target, page.encode("utf-8"), "project-page"))
 
+    coverage_target = generated / _COVERAGE_FILENAME
+    _register_target(generated, handwritten, coverage_target, seen_targets)
+    coverage_page = render_coverage_report(coverage)
+    planned.append((coverage_target, coverage_page.encode("utf-8"), "coverage-page"))
+
+    review_memories = [
+        memory
+        for memory in memories
+        if memory.status.value in {MemoryStatus.PENDING.value, MemoryStatus.DISPUTED.value}
+    ]
+    for memory in memories:
+        target = _memory_target(generated, memory.memory_id)
+        _register_target(generated, handwritten, target, seen_targets)
+        page = render_memory_card(memory, memory_reviews.get(memory.memory_id, ()))
+        planned.append((target, page.encode("utf-8"), "memory-card"))
+
+    if memory_ready:
+        review_target = generated / _MEMORY_REVIEW_FILENAME
+        _register_target(generated, handwritten, review_target, seen_targets)
+        review_page = render_memory_review_queue(review_memories)
+        planned.append((review_target, review_page.encode("utf-8"), "memory-review"))
+
     home_path = generated / HOME_FILENAME
     _register_target(generated, handwritten, home_path, seen_targets)
-    home_text = _render_task_home_prepared(prepared, timestamp)
+    view_links = [f"[[{_COVERAGE_FILENAME[:-3]}|来源覆盖报告]]"]
+    if memory_ready:
+        view_links.append(f"[[{_MEMORY_REVIEW_FILENAME[:-3]}|记忆审核队列]]")
+    home_text = _render_task_home_prepared(prepared, timestamp, view_links=view_links)
     planned.append((home_path, home_text.encode("utf-8"), "task-home"))
 
     with nullcontext() if dry_run else _lock_generated_directory(generated):
@@ -289,6 +517,11 @@ def generate_task_home(
         decision_count=sum(len(handoff.decisions) for handoff in prepared),
         generated_at=timestamp,
         scope=scope_report,
+        coverage_entry_count=len(coverage.entries),
+        memory_database=memory_path,
+        memory_ready=memory_ready,
+        memory_card_count=len(memories),
+        review_count=len(review_memories),
         changed=changed,
         written_files=written_files,
         removed_files=removed_files,
@@ -358,6 +591,33 @@ def _load_handoffs(database_path: Path, scope: ExportScope) -> list[Handoff]:
         store.close()
 
 
+def _resolve_optional_memory_database(value: Path | str | None) -> Path | None:
+    if value is None:
+        return None
+    path = Path(value).expanduser().resolve(strict=False)
+    if path.exists() and not path.is_file():
+        raise TaskHomeError(f"语义记忆数据库路径不是文件: {path}")
+    return path
+
+
+def _load_visible_memory_views(
+    database_path: Path,
+    scope: ExportScope,
+) -> tuple[list[SemanticMemory], dict[str, list[dict[str, object]]]]:
+    try:
+        with _ReadOnlyMemoryStore(database_path) as store:
+            memories = store.list_memories()
+            if scope.mode == "all":
+                visible = memories
+            else:
+                allowed_scopes = {f"project:{project_id}" for project_id in scope.project_ids}
+                visible = [memory for memory in memories if memory.scope in allowed_scopes]
+            reviews = {memory.memory_id: store.reviews(memory.memory_id) for memory in visible}
+    except (MemoryStoreError, OSError, sqlite3.Error) as error:
+        raise TaskHomeError(f"无法读取语义记忆数据库 {database_path}: {error}") from error
+    return visible, reviews
+
+
 def _prepare_handoffs(handoffs: Iterable[Handoff]) -> list[Handoff]:
     prepared: list[Handoff] = []
     seen_ids: set[str] = set()
@@ -410,6 +670,8 @@ def _validate_event(event: TaskEvent, task_id: str) -> None:
 def _render_task_home_prepared(
     prepared: list[Handoff],
     generated_at: str | datetime | None,
+    *,
+    view_links: Iterable[str] = (),
 ) -> str:
     timestamp = _canonical_generated_at(generated_at, prepared)
     counts = _status_counts(prepared)
@@ -487,6 +749,10 @@ def _render_task_home_prepared(
             continue
         for handoff in group:
             _append_task_block(lines, handoff)
+
+    links = tuple(view_links)
+    if links:
+        lines.extend(["## 数据视图", "", *[f"- {link}" for link in links], ""])
 
     return _wrap_generated("task-home", "\n".join(lines).rstrip() + "\n")
 
@@ -1198,6 +1464,7 @@ def _find_stale_generated_files(generated: Path, planned_keys: set[str]) -> list
     for directory_name, expected_kind in (
         (_TASK_DIR_NAME, "task-page"),
         (_PROJECT_DIR_NAME, "project-page"),
+        (_MEMORY_DIR_NAME, "memory-card"),
     ):
         base = generated / directory_name
         if not base.exists():
@@ -1219,6 +1486,16 @@ def _find_stale_generated_files(generated: Path, planned_keys: set[str]) -> list
                 previous = _read_existing_bytes(candidate)
                 if previous is not None and _generated_kind(previous) == expected_kind:
                     stale.append((candidate, previous))
+    for filename, expected_kind in (
+        (_COVERAGE_FILENAME, "coverage-page"),
+        (_MEMORY_REVIEW_FILENAME, "memory-review"),
+    ):
+        candidate = generated / filename
+        if _target_key(candidate) in planned_keys or not candidate.exists():
+            continue
+        previous = _read_existing_bytes(candidate)
+        if previous is not None and _generated_kind(previous) == expected_kind:
+            stale.append((candidate, previous))
     return sorted(stale, key=lambda entry: _target_key(entry[0]))
 
 
@@ -1245,6 +1522,11 @@ def _project_target(generated: Path, project_id: str) -> Path:
     return generated / _PROJECT_DIR_NAME / f"{project_component}.md"
 
 
+def _memory_target(generated: Path, memory_id: str) -> Path:
+    memory_component = _safe_path_component(memory_id, "memory_id")
+    return generated / _MEMORY_DIR_NAME / f"{memory_component}.md"
+
+
 def _assert_within_vault(vault: Path, target: Path) -> Path:
     resolved_vault = vault.resolve(strict=False)
     resolved_target = target.resolve(strict=False)
@@ -1269,6 +1551,11 @@ def _project_link(project_id: str) -> str:
 def _project_backlink(project_id: str) -> str:
     component = _safe_path_component(project_id, "project_id")
     return f"[[{_PROJECT_DIR_NAME}/{component}|返回项目快照]]"
+
+
+def _memory_link(memory: SemanticMemory) -> str:
+    component = _safe_path_component(memory.memory_id, "memory_id")
+    return f"[[{_MEMORY_DIR_NAME}/{component}|{_link_alias(memory.memory_id, component)}]]"
 
 
 def _task_link(task: Task) -> str:
