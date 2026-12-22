@@ -41,3 +41,5 @@ ctm task --db .\tasks.db handoff task-1
 - AgentCast 负责执行调度，后续通过 `ctm` 或受控接口访问数据层。
 
 详细架构见 [`docs/architecture.md`](docs/architecture.md)。
+
+本地 MCP 和 HTTP 网关的安装、客户端配置与接续示例见[本地任务网关](docs/local-task-gateway.md)。
