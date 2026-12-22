@@ -6,7 +6,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 from .models import ImportReport, MessageRecord
@@ -190,6 +190,82 @@ def import_jsonl(input_path: Path | str, archive_dir: Path | str, index_db: Path
                             duplicates -= 1
                 store.finish_rescan(checkpoint_key)
                 store.set_checkpoint(checkpoint_key, end_offset, line_number, file_size, True, prefix_hasher.hexdigest())
+    finally:
+        if store is not None:
+            store.close()
+    return ImportReport(
+        files_seen=1,
+        sessions_seen=len(sessions),
+        messages_seen=messages_seen,
+        messages_imported=messages_imported,
+        duplicates=duplicates,
+        unknown_time_count=unknown_time_count,
+        failed_count=failed_count,
+        dry_run=dry_run,
+        start_time=min(time_values) if time_values else None,
+        end_time=max(time_values) if time_values else None,
+    )
+
+
+def import_records(
+    records: Iterable[dict[str, Any]],
+    archive_dir: Path | str,
+    index_db: Path | str,
+    *,
+    source_path: Path | str,
+    source: str,
+    dry_run: bool = False,
+    line_number_start: int = 0,
+    line_numbers: Iterable[int] | None = None,
+) -> ImportReport:
+    """导入已规范化的记录，并保留原始会话文件作为来源路径。"""
+    path = Path(source_path)
+    sessions: set[tuple[str, str, str, str]] = set()
+    messages_seen = 0
+    messages_imported = 0
+    duplicates = 0
+    unknown_time_count = 0
+    failed_count = 0
+    time_values: list[str] = []
+    imported_at = utc_now()
+    store = None if dry_run else EvidenceStore(index_db, archive_dir)
+    if store is not None:
+        store.open()
+    try:
+        if line_numbers is None:
+            record_items = enumerate(records, start=line_number_start + 1)
+        else:
+            record_items = zip(line_numbers, records)
+        for line_number, item in record_items:
+            messages_seen += 1
+            try:
+                if not isinstance(item, dict):
+                    raise ValueError("规范化记录必须是对象")
+                record = _make_record(item, path, source, line_number, imported_at)
+            except (ValueError, TypeError):
+                failed_count += 1
+                continue
+            sessions.add((record.source, record.account, record.workspace, record.session_id))
+            if record.event_time is None and record.message_time is None:
+                unknown_time_count += 1
+            time_values.extend(value for value in (record.event_time, record.message_time) if value is not None)
+            if dry_run:
+                continue
+            if store is None:
+                raise RuntimeError("非 dry-run 导入必须打开 EvidenceStore")
+            record_hash = hashlib.sha256(
+                json.dumps(
+                    {"evidence_id": record.evidence_id, "record": item},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            store.archive_record(record, record_hash)
+            is_new, is_duplicate = store.save_message(record)
+            if is_new:
+                messages_imported += 1
+            if is_duplicate:
+                duplicates += 1
     finally:
         if store is not None:
             store.close()

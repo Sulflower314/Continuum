@@ -1,0 +1,196 @@
+"""Codex CLI rollout JSONL 解析器。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Iterator
+
+from .common import iter_json_objects, make_record, stable_message_id, unique_message_id
+
+SOURCE = "codex"
+
+_VISIBLE_TEXT_BLOCKS = {"input_text", "output_text", "text", "Text"}
+
+
+def _extract_codex_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        blocks = [content]
+    elif isinstance(content, list):
+        blocks = content
+    else:
+        return ""
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") in _VISIBLE_TEXT_BLOCKS:
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "\n".join(part for part in parts if part)
+
+
+def _update_context(record: dict[str, Any], payload: dict[str, Any], state: dict[str, str]) -> None:
+    for value in (payload.get("session_id"), record.get("session_id")):
+        if value:
+            state["session_id"] = str(value)
+    for value in (
+        payload.get("cwd"),
+        payload.get("workspace"),
+        record.get("cwd"),
+        record.get("workspace"),
+    ):
+        if isinstance(value, str) and value:
+            state["workspace"] = value
+            break
+
+
+def _is_internal_user_message(payload: dict[str, Any]) -> bool:
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(metadata, dict):
+        return False
+    kinds = metadata.get("content_item_kinds")
+    return isinstance(kinds, list) and bool(kinds) and any(kind != "user.text" for kind in kinds)
+
+
+def normalize_codex_record(
+    record: dict[str, Any],
+    path: Path | str,
+    *,
+    state: dict[str, Any],
+    used_ids: dict[str, int],
+) -> dict[str, Any] | None:
+    """规范化一条 Codex rollout 记录，供全量和增量导入共用。"""
+    file_path = Path(path)
+    record_type = record.get("type")
+    raw_payload = record.get("payload")
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+
+    if record_type == "session_meta":
+        meta = payload or record
+        session_value = meta.get("id") or meta.get("session_id") or record.get("session_id")
+        if session_value:
+            state["session_id"] = str(session_value)
+        workspace_value = (
+            meta.get("cwd")
+            or meta.get("workspace")
+            or record.get("cwd")
+            or record.get("workspace")
+        )
+        if isinstance(workspace_value, str) and workspace_value:
+            state["workspace"] = workspace_value
+        return None
+
+    _update_context(record, payload, state)
+    role: Any = None
+    content_raw: Any = None
+    timestamp: Any = None
+    explicit_id: Any = None
+    is_event_message = False
+
+    if record_type == "response_item":
+        if payload.get("type") != "message" or _is_internal_user_message(payload):
+            return None
+        role = payload.get("role") or record.get("role")
+        content_raw = payload.get("content")
+        timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
+        explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+    elif record_type == "event_msg":
+        is_event_message = True
+        event_type = payload.get("type")
+        if event_type in {"user_message", "agent_message"}:
+            role = "user" if event_type == "user_message" else "assistant"
+            content_raw = payload.get("message") or payload.get("content")
+            timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
+            explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+        elif event_type == "item_completed" and isinstance(payload.get("item"), dict):
+            item = payload["item"]
+            item_type = str(item.get("type") or "")
+            if item_type not in {"UserMessage", "AgentMessage"}:
+                return None
+            role = "user" if item_type == "UserMessage" else "assistant"
+            content_raw = item.get("content") or item.get("message")
+            timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
+            explicit_id = item.get("id") or item.get("message_id") or payload.get("id")
+        else:
+            return None
+    elif record_type == "message":
+        role = record.get("role") or payload.get("role")
+        content_raw = record.get("content") if "content" in record else payload.get("content")
+        timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
+        explicit_id = record.get("message_id") or record.get("id") or payload.get("id")
+    elif payload.get("type") == "message":
+        if _is_internal_user_message(payload):
+            return None
+        role = payload.get("role") or record.get("role")
+        content_raw = payload.get("content")
+        timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
+        explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+    else:
+        return None
+
+    normalized_role = str(role).strip().lower() if role is not None else ""
+    if normalized_role not in {"user", "assistant"}:
+        return None
+    content = _extract_codex_text(content_raw)
+    if not content.strip():
+        return None
+    previous = state.get("last_visible")
+    previous_origin = previous.get("origin") if isinstance(previous, dict) else None
+    same_identity = False
+    if isinstance(previous, dict) and previous_origin != ("event" if is_event_message else "response"):
+        same_identity = (
+            previous.get("role") == normalized_role
+            and previous.get("content") == content
+            and (
+                explicit_id is not None
+                and previous.get("message_id") == str(explicit_id)
+                or timestamp is not None
+                and previous.get("timestamp") == str(timestamp)
+            )
+        )
+    if same_identity:
+        return None
+
+    session_id = state["session_id"] or str(record.get("session_id") or "") or file_path.stem
+    workspace = state["workspace"] or str(record.get("cwd") or record.get("workspace") or "")
+    if explicit_id is not None and str(explicit_id).strip():
+        message_id = str(explicit_id)
+    else:
+        base_id = stable_message_id(SOURCE, session_id, normalized_role, content, timestamp)
+        message_id = unique_message_id(base_id, used_ids)
+    state["last_visible"] = {
+        "origin": "event" if is_event_message else "response",
+        "role": normalized_role,
+        "content": content,
+        "timestamp": str(timestamp) if timestamp is not None else None,
+        "message_id": message_id,
+    }
+    return make_record(
+        source=SOURCE,
+        account="",
+        workspace=workspace,
+        session_id=session_id,
+        message_id=message_id,
+        role=normalized_role,
+        content=content,
+        event_time=timestamp,
+    )
+
+
+def iter_codex_rollout(path: Path | str, *, account: str = "local") -> Iterator[dict[str, Any]]:
+    """解析 Codex CLI rollout JSONL，产出规范化对话消息字典。"""
+    state: dict[str, Any] = {"session_id": "", "workspace": ""}
+    used_ids: dict[str, int] = {}
+    for record in iter_json_objects(path):
+        normalized = normalize_codex_record(
+            record,
+            path,
+            state=state,
+            used_ids=used_ids,
+        )
+        if normalized is not None:
+            normalized["account"] = account
+            yield normalized

@@ -47,6 +47,9 @@ class ImportReport:
     dry_run: bool
     start_time: str | None
     end_time: str | None
+    unreadable_files: int = 0
+    unauthorized_files: int = 0
+    parse_failed_lines: int = 0
 
 
 @dataclass(frozen=True)

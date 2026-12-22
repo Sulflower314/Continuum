@@ -6,11 +6,14 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
 from . import __version__
 from .tasks import TaskStore, TaskStatus, TaskStoreError
+from .evidence.models import ImportReport
+from .sessions.discovery import import_session_files, normalize_source
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -100,7 +103,90 @@ def build_parser() -> argparse.ArgumentParser:
     http = transports.add_parser("http", help="在 127.0.0.1 上提供 JSON 任务接口。")
     http.add_argument("--callers", type=Path, required=True, help="调用者及其令牌环境变量的 JSON 配置。")
     http.add_argument("--port", type=int, default=8765, help="本机端口，0 表示自动分配。")
+    sessions = task_parser.add_parser("sessions", help="发现和导入本地 Agent 会话。")
+    session_commands = sessions.add_subparsers(dest="sessions_command")
+    session_import = session_commands.add_parser("import", help="导入 Codex 或 Claude Code 会话。")
+    session_import.add_argument(
+        "--source",
+        choices=("all", "codex", "claude", "claude-code", "claude_code"),
+        default="all",
+        help="会话来源，默认导入 Codex 和 Claude Code。",
+    )
+    session_import.add_argument(
+        "--root",
+        action="append",
+        type=Path,
+        help="覆盖默认会话根目录，可重复指定。",
+    )
+    session_import.add_argument(
+        "--account",
+        default=os.environ.get("CONTINUUM_ACCOUNT", "local"),
+        help="写入证据层的账号别名。",
+    )
+    session_import.add_argument(
+        "--data-dir",
+        type=Path,
+        help="数据目录，默认使用 CONTINUUM_DATA_DIR 或用户目录下的 .continuum。",
+    )
+    session_import.add_argument("--database", type=Path, help="覆盖证据 SQLite 文件路径。")
+    session_import.add_argument("--archive-dir", type=Path, help="覆盖原始证据档案目录。")
+    session_import.add_argument("--dry-run", action="store_true", help="只解析和统计，不写入数据库或档案。")
+    session_import.add_argument("--json", action="store_true", help="以 JSON 输出统计结果。")
     return parser
+
+
+def _empty_report(dry_run: bool) -> ImportReport:
+    return ImportReport(0, 0, 0, 0, 0, 0, 0, dry_run, None, None)
+
+
+def _merge_reports(reports: list[ImportReport], *, dry_run: bool) -> ImportReport:
+    times = [value for report in reports for value in (report.start_time, report.end_time) if value is not None]
+    return ImportReport(
+        files_seen=sum(report.files_seen for report in reports),
+        sessions_seen=sum(report.sessions_seen for report in reports),
+        messages_seen=sum(report.messages_seen for report in reports),
+        messages_imported=sum(report.messages_imported for report in reports),
+        duplicates=sum(report.duplicates for report in reports),
+        unknown_time_count=sum(report.unknown_time_count for report in reports),
+        failed_count=sum(report.failed_count for report in reports),
+        dry_run=dry_run,
+        start_time=min(times) if times else None,
+        end_time=max(times) if times else None,
+        unreadable_files=sum(report.unreadable_files for report in reports),
+        unauthorized_files=sum(report.unauthorized_files for report in reports),
+        parse_failed_lines=sum(report.parse_failed_lines for report in reports),
+    )
+
+
+def _run_session_import(args: argparse.Namespace) -> int:
+    if args.source == "all":
+        sources = ("codex", "claude-code")
+    else:
+        sources = (normalize_source(args.source),)
+    data_dir = args.data_dir or Path(os.environ.get("CONTINUUM_DATA_DIR") or Path.home() / ".continuum")
+    database = args.database or data_dir / "evidence.db"
+    archive_dir = args.archive_dir or data_dir / "archive"
+    reports: dict[str, ImportReport] = {}
+    for source in sources:
+        reports[source] = import_session_files(
+            source,
+            archive_dir,
+            database,
+            roots=args.root,
+            account=args.account,
+            dry_run=args.dry_run,
+        )
+    total = _merge_reports(list(reports.values()), dry_run=args.dry_run) if reports else _empty_report(args.dry_run)
+    if args.json:
+        print(json.dumps({"sources": {key: asdict(value) for key, value in reports.items()}, "total": asdict(total)}, ensure_ascii=False))
+    else:
+        print(
+            f"会话导入完成：文件 {total.files_seen}，会话 {total.sessions_seen}，"
+            f"消息 {total.messages_seen}，新增 {total.messages_imported}，重复 {total.duplicates}，"
+            f"解析失败 {total.parse_failed_lines}，缺少消息时间 {total.unknown_time_count}，"
+            f"不可读 {total.unreadable_files}，未授权 {total.unauthorized_files}。"
+        )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -112,6 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .gateway.command import run_gateway
 
         return run_gateway(arguments)
+    if arguments.command == "sessions" and arguments.sessions_command == "import":
+        return _run_session_import(arguments)
     return 0
 
 

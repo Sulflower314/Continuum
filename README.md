@@ -4,7 +4,7 @@ Continuum（连续体）用于连接跨 AI 的工作连续性和个人时间线�
 
 ## 当前阶段
 
-Issue #1 建立可安装的 Python 工程骨架、仓库卫生规则、合成测试夹具约定和架构基线。真实会话、个人档案、数据库、日志和 Obsidian Vault 都不放入源码仓库。
+Issue #3 已加入 Codex CLI 和 Claude Code 的本地 JSONL 会话解析与证据层导入入口。真实会话、个人档案、数据库、日志和 Obsidian Vault 都不放入源码仓库。
 
 Issue #4 已实现独立的任务状态库。`TaskStore` 通过 SQLite 保存任务快照和追加式事件，写操作使用 `expected_revision` 做乐观并发控制，`get_handoff()` 返回有限的任务接续上下文。任务库只保存不透明的 `evidence_ref`，不复制证据正文。
 
@@ -32,6 +32,23 @@ ctm task --db .\tasks.db handoff task-1
 如果环境不能联网，需要提前在虚拟环境中提供 `setuptools`，再使用 `--no-index --no-build-isolation --no-deps .` 安装本地项目。
 
 真实数据目录通过 `.env` 中的 `CONTINUUM_DATA_DIR` 约定，并应位于仓库之外。`.env.example` 只提供示例，不包含密钥或个人路径。
+
+## 本地会话接入
+
+默认扫描以下目录中的 JSONL 文件。
+
+- Codex：`CODEX_HOME/sessions` 和 `CODEX_HOME/archived_sessions`，未设置 `CODEX_HOME` 时使用用户目录下的 `.codex`
+- Claude Code：`CLAUDE_CONFIG_DIR/projects`，未设置 `CLAUDE_CONFIG_DIR` 时使用用户目录下的 `.claude`
+
+先执行 dry-run 查看统计，再执行实际导入。
+
+```powershell
+.\.venv\Scripts\ctm sessions import --dry-run --json
+.\.venv\Scripts\ctm sessions import --source codex --dry-run --json
+.\.venv\Scripts\ctm sessions import --source claude-code
+```
+
+`--root` 可以重复指定会话文件或目录。数据库和原始证据档案默认写入 `CONTINUUM_DATA_DIR`，也可以用 `--database` 和 `--archive-dir` 分别覆盖。导入器按来源、账号和文件保存检查点，追加运行只处理新增部分。JSON 报告按来源列出解析失败、不可读、未授权和缺少消息时间的统计。
 
 ## 设计边界
 
