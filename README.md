@@ -12,6 +12,8 @@ Issue #7 已加入独立的可审核语义记忆库。候选记忆经过单一�
 
 Issue #6 已建立更多客户端和网页导出的覆盖矩阵。覆盖报告使用 `covered`、`partial` 和 `unavailable` 三种状态，本地 Codex CLI 与 Claude Code 适配器保留父消息和可选分支字段，外部来源只在官方资料和脱敏样本足够时升级状态。
 
+Issue #8 提供可重建的 Obsidian 任务首页、项目快照和任务详情页。生成器只读取任务状态层，证据只展示不透明的原始 ID，不读取或复制证据正文。覆盖报告、记忆卡片和审核队列依赖后续数据层，在数据源与审核接口就绪前不生成占位页面。
+
 ## Windows 开发
 
 需要 Python 3.11 或更高版本。建议在 PowerShell 中创建仓库外的虚拟环境，安装本地项目后运行基础检查。
@@ -32,6 +34,17 @@ ctm task --db .\tasks.db create task-1 --project-id demo --goal "完成任务状
 ctm task --db .\tasks.db get task-1
 ctm task --db .\tasks.db handoff task-1
 ```
+
+Obsidian 视图通过 `ctm obsidian task-home` 生成。请分别配置生成目录和手写目录；生成器只会写入 `--generated-dir`，不会创建或写入 `--handwritten-dir`，并拒绝把源码仓库（包括 `--repository-root`）配置成生成目录。导出范围必须显式指定 `--project-id` 或 `--scope all`，未授权项目不会进入首页、项目页或任务详情。
+
+```powershell
+ctm obsidian task-home --db .\tasks.db --generated-dir D:\Notes\ContinuumGenerated --handwritten-dir D:\Notes\ContinuumManual --project-id demo
+ctm obsidian task-home --db .\tasks.db --generated-dir D:\Notes\ContinuumGenerated --project-id demo --dry-run --json
+```
+
+首页列出各项目快照入口、阻塞信息、下一步行动和状态分组。项目快照页展示任务统计、进行中任务、阻塞项、下一步及任务链接；任务详情页提供原样证据 ID 和证据引用区。生成器在覆盖或清理前复核文件的原始字节，检测到手写修改时保留文件。相同任务快照重复生成的字节保持一致，每个文件通过临时文件和原子替换更新，失败后可直接重试。
+
+同一生成目录一次只允许一个同步。若同步锁已被占用，请等待当前同步结束后重试。生成器在 `.continuum-task-home.lock` 上持有系统文件锁，进程结束时自动释放。预览模式不会创建或获取此锁。
 
 如果环境不能联网，需要提前在虚拟环境中提供 `setuptools`，再使用 `--no-index --no-build-isolation --no-deps .` 安装本地项目。
 

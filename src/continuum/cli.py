@@ -178,6 +178,10 @@ def build_parser() -> argparse.ArgumentParser:
     work = memory_commands.add_parser("work", help="处理提取队列并同步已审核记忆。")
     work.add_argument("--hindsight-url")
     work.add_argument("--limit", type=int, default=100)
+
+    from .obsidian.cli import add_obsidian_parser
+
+    add_obsidian_parser(task_parser)
     return parser
 
 
@@ -260,6 +264,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_session_coverage(arguments)
     if arguments.command == "memory":
         return _run_memory_command(arguments)
+    if arguments.command == "obsidian":
+        from .obsidian.cli import run_obsidian_command
+
+        return run_obsidian_command(arguments)
     return 0
 
 
