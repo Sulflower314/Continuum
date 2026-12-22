@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,8 +27,10 @@ from ..tasks import (
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 Text = Annotated[str, StringConstraints(max_length=8192)]
 Limit = Annotated[int, Field(ge=1, le=1000)]
+Revision = Annotated[int, Field(ge=1, le=2**63 - 1)]
 Status = Annotated[TaskStatus, Field(strict=False)]
 References = Annotated[list[Annotated[str, StringConstraints(max_length=512)]], Field(max_length=100)]
+DEFAULT_DECISION_LIMIT = 20
 
 
 class Input(BaseModel):
@@ -48,7 +52,8 @@ class ListTasks(Input):
     limit: Limit = 100
 
 
-class CreateTask(TaskId):
+class CreateTask(Input):
+    request_id: Identifier
     goal: Text
     next_action: Text | None = None
     owner: Identifier | None = None
@@ -56,7 +61,7 @@ class CreateTask(TaskId):
 
 
 class TaskMutation(TaskId):
-    expected_revision: Annotated[int, Field(ge=1, le=2**63 - 1)]
+    expected_revision: Revision
     reason: Text | None = None
     evidence_refs: References = Field(default_factory=list)
 
@@ -76,6 +81,8 @@ class TransitionTask(TaskMutation):
 
 class HandoffTask(TaskId):
     recent_limit: Limit = 20
+    decision_limit: Annotated[int, Field(ge=1, le=100)] = DEFAULT_DECISION_LIMIT
+    decisions_before_revision: Revision | None = None
 
 
 @dataclass(frozen=True)
@@ -88,8 +95,10 @@ class Operation:
 OPERATIONS = {
     "list_tasks": Operation(ListTasks, "List tasks in the configured project."),
     "get_task": Operation(TaskId, "Read the current task snapshot and revision."),
-    "handoff_task": Operation(HandoffTask, "Read a task snapshot, recent events, and recorded decisions."),
-    "create_task": Operation(CreateTask, "Create a task in the configured project.", writes=True),
+    "handoff_task": Operation(HandoffTask, "Read a task snapshot, recent events, and a page of recorded decisions."),
+    "create_task": Operation(
+        CreateTask, "Create a task using a project-local request ID. Use the returned task_id to continue.", writes=True,
+    ),
     "update_task": Operation(UpdateTask, "Update fields or record a decision at the current revision.", writes=True),
     "transition_task": Operation(TransitionTask, "Transition a task. Completion requires a verification result.", writes=True),
 }
@@ -147,16 +156,22 @@ class TaskGateway:
         if name == "list_tasks":
             return [task.to_dict() for task in store.list_tasks(project_id=principal.project_id, **values)]
         if name == "create_task":
+            # 创建键只在项目内重用。后续查询和 CLI 使用返回的持久任务 ID。
+            identity = json.dumps([principal.project_id, values.pop("request_id")], ensure_ascii=True).encode("ascii")
+            task_id = f"gw-{hashlib.sha256(identity).hexdigest()}"
             try:
-                return store.create_task(project_id=principal.project_id, actor=principal.actor, **values).to_dict()
+                return store.create_task(
+                    task_id, project_id=principal.project_id, actor=principal.actor, **values,
+                ).to_dict()
             except DuplicateTaskError:
-                self._require_project(principal, store.get_task(values["task_id"]))
+                self._require_project(principal, store.get_task(task_id))
                 raise
 
         current = self._require_project(principal, store.get_task(values["task_id"]))
         if name == "get_task":
             return current.to_dict()
         if name == "handoff_task":
+            values.setdefault("decision_limit", DEFAULT_DECISION_LIMIT)
             return store.get_handoff(**values).to_dict()
         if name == "update_task":
             return store.update_task(actor=principal.actor, **values).to_dict()

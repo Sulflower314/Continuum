@@ -6,7 +6,9 @@
 python -m pip install ".[gateway]"
 ```
 
-两个入口使用同一任务数据库。示例将合成任务放在系统临时目录，真实任务库请显式指定仓库外的路径。任务 ID 在库内唯一，建议使用项目名前缀。调用者绑定一个项目，默认只读，读写授权需要显式开启。
+两个入口使用同一任务数据库。示例将合成任务放在系统临时目录，真实任务库请显式指定仓库外的路径。调用者绑定一个项目，默认只读，读写授权需要显式开启。
+
+创建时提供项目内唯一的 `request_id`。同一个调用者用原参数重试会拿回同一任务的最新快照。后续操作使用创建响应中的 `task_id`。这个 ID 可直接用于 MCP、HTTP 和本地任务 CLI。已存在的任务继续使用其原有 ID。
 
 ## MCP 客户端
 
@@ -55,11 +57,12 @@ $ctmJob = Start-Job -ArgumentList $ctmExe, $ctmDemoDir -ScriptBlock {
 
 服务只绑定 `127.0.0.1`，默认端口 `8765`。非浏览器客户端向 `http://127.0.0.1:8765/v1/tasks/<工具名>` 发送 UTF-8 JSON POST，使用 `Authorization: Bearer <令牌>`。URL 使用数字地址 `127.0.0.1`。HTTP 接口使用普通 JSON 请求，MCP 客户端使用前面的 stdio 配置。
 
-MCP 客户端的数据库路径设为 `Join-Path $ctmDemoDir "tasks.db"` 的结果。用 MCP 的 `create_task` 在 `demo` 项目中创建 `demo-1`。HTTP 服务就绪后在同一 PowerShell 读取交接。
+MCP 客户端的数据库路径设为 `Join-Path $ctmDemoDir "tasks.db"` 的结果。用 MCP 的 `create_task` 提交 `{"request_id":"demo-1","goal":"核对合成记录"}`，把响应里的 `task_id` 填入 `$ctmTaskId`。HTTP 服务就绪后在同一 PowerShell 读取交接。
 
 ```powershell
+$ctmTaskId = '<create_task 响应返回的 task_id>'
 $ctmHeaders = @{ Authorization = "Bearer $env:CTM_DEMO_HTTP_TOKEN" }
-$ctmBody = @{ task_id = "demo-1" } | ConvertTo-Json -Compress
+$ctmBody = @{ task_id = $ctmTaskId } | ConvertTo-Json -Compress
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8765/v1/tasks/handoff_task" -Headers $ctmHeaders -ContentType "application/json; charset=utf-8" -Body $ctmBody
 Stop-Job -Job $ctmJob
 Remove-Job -Job $ctmJob
@@ -71,26 +74,28 @@ Remove-Job -Job $ctmJob
 | --- | --- |
 | `list_tasks` | 可选 `status`、`limit` |
 | `get_task` | `task_id` |
-| `create_task` | `task_id`、`goal`，可选 `next_action`、`owner`、`evidence_refs` |
+| `create_task` | `request_id`、`goal`，可选 `next_action`、`owner`、`evidence_refs` |
 | `update_task` | `task_id`、`expected_revision`，提交字段改动或用 `reason` 记录决策 |
 | `transition_task` | `task_id`、`expected_revision`、`to_status`，可选 `reason`、`next_action`、`evidence_refs`。完成时填写 `verification` |
-| `handoff_task` | `task_id`，可选 `recent_limit` |
+| `handoff_task` | `task_id`，可选 `recent_limit`、`decision_limit`、`decisions_before_revision` |
 
-1. 第一个客户端调用 `create_task`，将 `task_id` 交给接续人。记录进展和决策时调用 `update_task`；阻塞时用 `transition_task` 写入理由和下一步。
+1. 第一个客户端调用 `create_task`，将结果中的 `task_id` 交给接续人。用 `update_task` 记录进展和决策，用 `transition_task` 写入阻塞理由和下一步。
 2. 第二个客户端调用 `handoff_task`，查看任务、阻塞、下一步、近期事件和决策。以返回的 `task.revision` 作为写入时的 `expected_revision`。
 3. 工作恢复后转换为 `in_progress`，完成时提供可复核的验证结果。需要记录用户明确确认时，由用户执行现有的本地 `ctm task transition ... completed --user-confirmed` 命令。
 4. 遇到 `revision_conflict` 时，重新读任务与事件，再决定如何调整这次更新。HTTP 返回 409，MCP 工具返回 `isError`。两者都在 `error.actual_revision` 提供最新 revision。同项目的只读调用者可以交接阅读，跨项目任务返回 `task_not_found`。
 
-成功响应正文为 `{"result": ...}`，失败响应为 `{"error": {"code": "...", "message": "..."}}`。MCP 在 `structuredContent` 和文本结果中提供相同内容。
+网关默认返回最近 20 条决策，`decision_limit` 可设为 1 到 100。需要读更早的决策时，将响应中的 `next_decisions_before_revision` 传作下次调用的 `decisions_before_revision`。`next_decisions_before_revision` 为 `null` 时已读完。每页内部按 revision 升序排列。最近事件的窗口由 `recent_limit` 单独控制。
+
+成功响应正文为 `{"result": ...}`，任务执行失败响应为 `{"error": {"code": "...", "message": "..."}}`。MCP 工具结果在 `structuredContent` 和文本结果中提供相同内容。调用未知 MCP 工具时，服务返回 JSON-RPC 协议错误。
 
 ## AgentCast 桥接
 
 在当前 AgentCast 的 ACP 路径中，`session/new` 传入的 MCP 服务器清单为空。切换前由控制方用已授权的客户端获取交接，并在调用 AgentCast 时传入 `task_id` 与必要的任务字段。接续端已配置网关时，可以自行凭 ID 读取最新状态。仅在本机持有数据权限的控制方可用 `ctm task --db <路径> handoff <task_id>` 读取交接。传给模型的上下文应只包含本次任务需要的合成或授权信息。
 
-假设已将任务 `demo-1` 创建在上例的 MCP 配置中，可由控制方读最新交接，再把必要字段交给下一位 Agent。传入模型的文字来自已审核的任务字段。
+上例创建任务后，可由控制方用返回的任务 ID 读最新交接，再把必要字段交给下一位 Agent。传入模型的文字来自已审核的任务字段。
 
 ```powershell
-ctm task --db (Join-Path $ctmDemoDir "tasks.db") handoff demo-1
+ctm task --db (Join-Path $ctmDemoDir "tasks.db") handoff $ctmTaskId
 ```
 
 ## 合成演示

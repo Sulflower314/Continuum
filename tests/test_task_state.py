@@ -129,6 +129,17 @@ class TaskStateTests(unittest.TestCase):
                         self.assertIs(handoff.events[-1].user_confirmed, True)
                         self.assertEqual(handoff.events[-1].verification, "测试通过")
 
+    def test_current_schema_marker_does_not_skip_repair_of_missing_column(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tasks.db"
+            with TaskStore(path) as store:
+                store.create_task("t", "p", "目标", actor="user")
+                store.connection.execute("ALTER TABLE task_events DROP COLUMN verification")
+            with TaskStore(path) as store:
+                self.assertIsNone(store.list_events("t")[0].verification)
+                store.transition_task("t", "completed", actor="user", expected_revision=1, verification="复核通过")
+                self.assertEqual(store.list_events("t")[-1].verification, "复核通过")
+
     def test_revision_conflict_does_not_change_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -3,11 +3,12 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from importlib.util import find_spec
 from pathlib import Path
@@ -17,11 +18,13 @@ from unittest.mock import patch
 if find_spec("mcp") is None:
     raise unittest.SkipTest('Install ".[gateway]" to exercise the local gateway.')
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
 
 from continuum.gateway.http_server import TaskHTTPServer, load_callers
 from continuum.gateway.service import Principal, TaskGateway
+from continuum.tasks import TaskStore
 
 WRITER = "w" * 32
 READER = "r" * 32
@@ -65,9 +68,9 @@ class GatewayTests(unittest.TestCase):
     @contextmanager
     def http_task(self):
         with self.http_server() as port:
-            status, _ = self.http(port, "create_task", {"task_id": "demo-1", "goal": "交接"})
+            status, reply = self.http(port, "create_task", {"request_id": "demo-1", "goal": "交接"})
             self.assertEqual(status, 200)
-            yield port
+            yield port, {"task_id": reply["result"]["task_id"]}
 
     @contextmanager
     def callers_file(self, entries, env):
@@ -102,8 +105,8 @@ class GatewayTests(unittest.TestCase):
                         self.assertFalse(reply.isError, reply.content)
                         return reply.structuredContent["result"]
 
-                    task = {"task_id": "demo-1"}
-                    created = await call("create_task", {**task, "goal": "核对合成记录"})
+                    created = await call("create_task", {"request_id": "demo-1", "goal": "核对合成记录"})
+                    task = {"task_id": created["task_id"]}
                     self.assertEqual(created["revision"], 1)
                     await call("update_task", {
                         **task, "expected_revision": 1, "reason": "保留原始记录",
@@ -119,9 +122,9 @@ class GatewayTests(unittest.TestCase):
                     })
                     self.assertTrue(conflict.isError)
                     self.assertEqual(conflict.structuredContent["error"]["actual_revision"], 3)
+                    return task
 
-        asyncio.run(first_client())
-        task = {"task_id": "demo-1"}
+        task = asyncio.run(first_client())
         with self.http_server() as port:
             status, reply = self.http(port, "handoff_task", task)
             handoff = reply["result"]
@@ -150,8 +153,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(event["after"]["status"], "completed")
 
     def test_authentication_and_project_scope(self):
-        with self.http_task() as port:
-            task = {"task_id": "demo-1"}
+        with self.http_task() as (port, task):
             update = {**task, "expected_revision": 1, "next_action": "复查"}
             for token in (None, "z" * 32):
                 self.assertEqual(self.http(port, "get_task", task, token)[0], 401)
@@ -161,17 +163,16 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(self.http(port, "get_task", task, OTHER)[0], 404)
             self.assertEqual(self.http(port, "handoff_task", task, OTHER)[0], 404)
             self.assertEqual(self.http(port, "update_task", update, OTHER)[0], 404)
-            self.assertEqual(self.http(port, "create_task", {**task, "goal": "冲突"}, OTHER)[0], 404)
             self.assertEqual(self.http(port, "list_tasks", {}, OTHER)[1]["result"], [])
             self.assertEqual(self.http(port, "update_task", {**update, "actor": "spoof"})[0], 400)
             self.assertEqual(self.http(port, "list_tasks", {"project_id": "other"})[0], 400)
             self.assertEqual(self.http(port, "get_task", task)[1]["result"]["revision"], 1)
 
     def test_revision_conflict_reports_latest_revision(self):
-        with self.http_task() as port, ThreadPoolExecutor(max_workers=2) as pool:
+        with self.http_task() as (port, task), ThreadPoolExecutor(max_workers=2) as pool:
             def update(action):
                 return self.http(port, "update_task", {
-                    "task_id": "demo-1", "expected_revision": 1, "next_action": action,
+                    **task, "expected_revision": 1, "next_action": action,
                 })
 
             replies = dict(pool.map(update, ("第一条", "第二条")))
@@ -181,7 +182,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(replies[200]["result"]["revision"], 2)
 
     def test_http_refuses_nonlocal_host_and_browser_origin(self):
-        with self.http_task() as port:
+        with self.http_task() as (port, _):
             for header in ({"Host": "demo.invalid"}, {"Origin": "http://demo.invalid"}):
                 self.assertEqual(self.http(port, "list_tasks", {}, extra_headers=header)[0], 403)
 
@@ -192,12 +193,86 @@ class GatewayTests(unittest.TestCase):
                     await session.initialize()
                     tools = (await session.list_tools()).tools
                     self.assertEqual({tool.name for tool in tools}, {"get_task", "list_tasks", "handoff_task"})
-                    denied = await session.call_tool("create_task", {"task_id": "t", "goal": "禁止创建"})
+                    denied = await session.call_tool("create_task", {"request_id": "t", "goal": "禁止创建"})
                     self.assertTrue(denied.isError)
                     self.assertEqual(denied.structuredContent["error"]["code"], "forbidden")
 
         asyncio.run(read_only())
         self.assertFalse(self.db.exists())
+
+    def test_creation_keys_are_project_local_and_stable_across_restart(self):
+        request = {"request_id": "demo-1", "goal": "交接"}
+        with self.http_task() as (port, first):
+            status, second = self.http(port, "create_task", request, OTHER)
+            self.assertEqual(status, 200)
+            other_id = second["result"]["task_id"]
+            self.assertNotEqual(first["task_id"], other_id)
+            status, reply = self.http(port, "update_task", {
+                **first, "expected_revision": 1, "next_action": "复查",
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["result"]["revision"], 2)
+        with self.http_server() as port:
+            status, retry = self.http(port, "create_task", request)
+            self.assertEqual(status, 200)
+            self.assertEqual(retry["result"]["task_id"], first["task_id"])
+            self.assertEqual(retry["result"]["revision"], 2)
+            status, retry = self.http(port, "create_task", request, OTHER)
+            self.assertEqual(status, 200)
+            self.assertEqual(retry["result"]["task_id"], other_id)
+            self.assertEqual(retry["result"]["revision"], 1)
+            status, _ = self.http(port, "create_task", {**request, "goal": "不同目标"})
+            self.assertEqual(status, 409)
+        with TaskStore(self.db) as store:
+            self.assertEqual(store.get_task(first["task_id"]).project_id, "demo")
+            self.assertEqual(store.get_task(other_id).project_id, "other")
+            self.assertEqual(len(store.list_events(first["task_id"])), 2)
+
+    def test_gateway_reads_committed_snapshot_while_a_writer_is_active(self):
+        with self.http_task() as (port, task), closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE tasks SET next_action = ? WHERE task_id = ?", ("待提交", task["task_id"]))
+            status, reply = self.http(port, "handoff_task", task, READER)
+            self.assertEqual(status, 200)
+            self.assertIsNone(reply["result"]["task"]["next_action"])
+            writer.commit()
+            status, reply = self.http(port, "get_task", task, READER)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["result"]["next_action"], "待提交")
+
+    def test_handoff_bounds_decisions_and_pages_older_notes(self):
+        with self.http_task() as (port, task):
+            with TaskStore(self.db) as store:
+                for i in range(25):
+                    store.update_task(**task, actor="http-agent", expected_revision=i + 1, reason=f"决策 {i + 1}")
+                store.update_task(**task, actor="http-agent", expected_revision=26, next_action="执行")
+            status, reply = self.http(port, "handoff_task", {**task, "recent_limit": 1})
+            self.assertEqual(status, 200)
+            handoff = reply["result"]
+            self.assertEqual([event["revision"] for event in handoff["events"]], [27])
+            self.assertEqual([event["revision"] for event in handoff["decisions"]], list(range(7, 27)))
+            cursor = handoff["next_decisions_before_revision"]
+            self.assertEqual(cursor, 7)
+            for revisions, expected_cursor in (([5, 6], 5), ([3, 4], 3), ([2], None)):
+                status, reply = self.http(port, "handoff_task", {
+                    **task, "recent_limit": 1, "decision_limit": 2, "decisions_before_revision": cursor,
+                })
+                self.assertEqual(status, 200)
+                handoff = reply["result"]
+                self.assertEqual([event["revision"] for event in handoff["decisions"]], revisions)
+                cursor = handoff["next_decisions_before_revision"]
+                self.assertEqual(cursor, expected_cursor)
+
+    def test_unknown_stdio_tool_uses_a_protocol_error(self):
+        async def check():
+            async with stdio_client(self.mcp_parameters()) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    with self.assertRaises(McpError) as error:
+                        await session.call_tool("unknown_task_tool", {})
+                    self.assertEqual(error.exception.error.code, types.INVALID_PARAMS)
+
+        asyncio.run(check())
 
     def test_caller_configuration_requires_distinct_environment_tokens(self):
         entry = {"project_id": "demo", "actor": "agent", "token_env": "CTM_DEMO_TOKEN"}

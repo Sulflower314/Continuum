@@ -13,6 +13,7 @@ from .models import Handoff, Task, TaskEvent, TaskStatus
 
 
 SCHEMA_VERSION = 2
+TASK_APPLICATION_ID = 0x43544D54
 _UNSET = object()
 _STATUS_VALUES = tuple(status.value for status in TaskStatus)
 _TERMINAL_STATUSES = {TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value}
@@ -138,11 +139,15 @@ class TaskStore:
     def _create_schema(self) -> None:
         db = self._db()
         application_id = int(db.execute("PRAGMA application_id").fetchone()[0])
-        if application_id not in (0, 0x43544D54):
+        if application_id not in (0, TASK_APPLICATION_ID):
             raise ValidationError("数据库不是 Continuum 任务库")
         user_version = int(db.execute("PRAGMA user_version").fetchone()[0])
         if user_version > SCHEMA_VERSION:
             raise ValidationError(f"不支持的任务库版本 {user_version}")
+        if application_id == TASK_APPLICATION_ID and user_version == SCHEMA_VERSION:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(task_events)")}
+            if {"verification", "user_confirmed"} <= columns:
+                return
         if application_id == 0 and user_version == 0:
             tables = {
                 row[0]
@@ -202,7 +207,7 @@ class TaskStore:
                 "ALTER TABLE task_events ADD COLUMN user_confirmed INTEGER "
                 "CHECK (user_confirmed IN (0, 1))"
             )
-        db.execute("PRAGMA application_id = 0x43544D54")
+        db.execute(f"PRAGMA application_id = {TASK_APPLICATION_ID}")
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         db.commit()
 
@@ -473,9 +478,20 @@ class TaskStore:
         ).fetchall()
         return [_event_from_row(row) for row in rows]
 
-    def get_handoff(self, task_id: str, *, recent_limit: int = 20) -> Handoff:
+    def get_handoff(
+        self,
+        task_id: str,
+        *,
+        recent_limit: int = 20,
+        decision_limit: int | None = None,
+        decisions_before_revision: int | None = None,
+    ) -> Handoff:
         if recent_limit < 1 or recent_limit > 1000:
             raise ValidationError("recent_limit 必须在 1 到 1000 之间")
+        if decision_limit is not None and not 1 <= decision_limit <= 1000:
+            raise ValidationError("decision_limit 必须在 1 到 1000 之间")
+        if decisions_before_revision is not None and not 1 <= decisions_before_revision < 2**63:
+            raise ValidationError("decisions_before_revision 必须是有效的正 revision")
         db = self._db()
         db.execute("BEGIN")
         try:
@@ -487,16 +503,25 @@ class TaskStore:
                 "SELECT * FROM task_events WHERE task_id = ? ORDER BY revision DESC LIMIT ?",
                 (task_id, recent_limit + 1),
             ).fetchall()
+            decision_conditions = ["task_id = ?", "(reason IS NOT NULL OR evidence_refs_json != '[]')"]
+            decision_parameters: list[Any] = [task_id]
+            if decisions_before_revision is not None:
+                decision_conditions.append("revision < ?")
+                decision_parameters.append(decisions_before_revision)
+            decision_parameters.append(-1 if decision_limit is None else decision_limit + 1)
             decision_rows = db.execute(
-                "SELECT * FROM task_events WHERE task_id = ? "
-                "AND (reason IS NOT NULL OR evidence_refs_json != '[]') "
-                "ORDER BY revision",
-                (task_id,),
+                f"SELECT * FROM task_events WHERE {' AND '.join(decision_conditions)} "
+                "ORDER BY revision DESC LIMIT ?",
+                decision_parameters,
             ).fetchall()
+            next_decisions_before_revision = None
+            if decision_limit is not None and len(decision_rows) > decision_limit:
+                decision_rows = decision_rows[:decision_limit]
+                next_decisions_before_revision = decision_rows[-1]["revision"]
             has_more = len(event_rows) > recent_limit
             events = tuple(_event_from_row(item) for item in reversed(event_rows[:recent_limit]))
-            decisions = tuple(_event_from_row(item) for item in decision_rows)
-            return Handoff(SCHEMA_VERSION, task, events, decisions, has_more)
+            decisions = tuple(_event_from_row(item) for item in reversed(decision_rows))
+            return Handoff(SCHEMA_VERSION, task, events, decisions, has_more, next_decisions_before_revision)
         finally:
             db.rollback()
 
