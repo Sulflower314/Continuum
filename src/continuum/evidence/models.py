@@ -31,6 +31,8 @@ class MessageRecord:
     line_number: int
     imported_at: str
     raw: dict[str, Any]
+    parent_message_id: str | None = None
+    branch_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,3 +65,5 @@ class SearchResult:
     content: str
     event_time: str | None
     event_time_raw: str | None
+    parent_message_id: str | None = None
+    branch_id: str | None = None

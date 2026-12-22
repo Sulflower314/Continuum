@@ -8,6 +8,8 @@ Issue #3 已加入 Codex CLI 和 Claude Code 的本地 JSONL 会话解析与证�
 
 Issue #4 已实现独立的任务状态库。`TaskStore` 通过 SQLite 保存任务快照和追加式事件，写操作使用 `expected_revision` 做乐观并发控制，`get_handoff()` 返回有限的任务接续上下文。任务库只保存不透明的 `evidence_ref`，不复制证据正文。
 
+Issue #6 已建立更多客户端和网页导出的覆盖矩阵。覆盖报告使用 `covered`、`partial` 和 `unavailable` 三种状态，本地 Codex CLI 与 Claude Code 适配器保留父消息和可选分支字段，外部来源只在官方资料和脱敏样本足够时升级状态。
+
 ## Windows 开发
 
 需要 Python 3.11 或更高版本。建议在 PowerShell 中创建仓库外的虚拟环境，安装本地项目后运行基础检查。
@@ -46,9 +48,10 @@ ctm task --db .\tasks.db handoff task-1
 .\.venv\Scripts\ctm sessions import --dry-run --json
 .\.venv\Scripts\ctm sessions import --source codex --dry-run --json
 .\.venv\Scripts\ctm sessions import --source claude-code
+.\.venv\Scripts\ctm sessions coverage --json
 ```
 
-`--root` 可以重复指定会话文件或目录。数据库和原始证据档案默认写入 `CONTINUUM_DATA_DIR`，也可以用 `--database` 和 `--archive-dir` 分别覆盖。导入器按来源、账号和文件保存检查点，追加运行只处理新增部分。JSON 报告按来源列出解析失败、不可读、未授权和缺少消息时间的统计。
+`--root` 可以重复指定会话文件或目录。数据库和原始证据档案默认写入 `CONTINUUM_DATA_DIR`，也可以用 `--database` 和 `--archive-dir` 分别覆盖。导入器按来源、账号和文件保存检查点，追加运行只处理新增部分。JSON 报告按来源列出解析失败、不可读、未授权和缺少消息时间的统计。`sessions coverage --json` 输出 Issue #6 的客户端覆盖矩阵。
 
 ## 设计边界
 

@@ -14,6 +14,7 @@ from . import __version__
 from .tasks import TaskStore, TaskStatus, TaskStoreError
 from .evidence.models import ImportReport
 from .sessions.discovery import import_session_files, normalize_source
+from .sessions.coverage import default_coverage_report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -132,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
     session_import.add_argument("--archive-dir", type=Path, help="覆盖原始证据档案目录。")
     session_import.add_argument("--dry-run", action="store_true", help="只解析和统计，不写入数据库或档案。")
     session_import.add_argument("--json", action="store_true", help="以 JSON 输出统计结果。")
+    coverage = session_commands.add_parser("coverage", help="输出会话来源覆盖报告。")
+    coverage.add_argument("--json", action="store_true", help="以 JSON 输出覆盖报告。")
     return parser
 
 
@@ -189,6 +192,16 @@ def _run_session_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_session_coverage(args: argparse.Namespace) -> int:
+    report = default_coverage_report()
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False))
+        return 0
+    for entry in report.entries:
+        print(f"{entry.status.value}\t{entry.source}\t{entry.evidence}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """解析命令行参数并返回进程退出码。"""
     arguments = build_parser().parse_args(argv)
@@ -200,6 +213,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_gateway(arguments)
     if arguments.command == "sessions" and arguments.sessions_command == "import":
         return _run_session_import(arguments)
+    if arguments.command == "sessions" and arguments.sessions_command == "coverage":
+        return _run_session_coverage(arguments)
     return 0
 
 

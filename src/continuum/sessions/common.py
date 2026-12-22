@@ -70,9 +70,11 @@ def make_record(
     role: str,
     content: str,
     event_time: Any,
+    parent_message_id: Any = None,
+    branch_id: Any = None,
 ) -> dict[str, Any]:
     """构造可直接交给 continuum.evidence.import_jsonl 的字典。"""
-    return {
+    record = {
         "source": source,
         "account": str(account or ""),
         "workspace": str(workspace or ""),
@@ -82,3 +84,8 @@ def make_record(
         "content": content,
         "event_time": None if event_time in (None, "") else str(event_time),
     }
+    if parent_message_id not in (None, ""):
+        record["parent_message_id"] = str(parent_message_id)
+    if branch_id not in (None, ""):
+        record["branch_id"] = str(branch_id)
+    return record

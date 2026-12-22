@@ -95,6 +95,8 @@ def _make_record(item: dict[str, Any], source_path: Path, source: str, line_numb
         line_number=line_number,
         imported_at=imported_at,
         raw=dict(item),
+        parent_message_id=str(item["parent_message_id"]) if item.get("parent_message_id") not in (None, "") else None,
+        branch_id=str(item["branch_id"]) if item.get("branch_id") not in (None, "") else None,
     )
 
 

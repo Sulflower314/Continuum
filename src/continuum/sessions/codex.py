@@ -12,6 +12,13 @@ SOURCE = "codex"
 _VISIBLE_TEXT_BLOCKS = {"input_text", "output_text", "text", "Text"}
 
 
+def _first_value(*values: Any) -> Any:
+    for value in values:
+        if value not in (None, ""):
+            return value
+    return None
+
+
 def _extract_codex_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -88,6 +95,8 @@ def normalize_codex_record(
     content_raw: Any = None
     timestamp: Any = None
     explicit_id: Any = None
+    parent_message_id: Any = None
+    branch_id: Any = None
     is_event_message = False
 
     if record_type == "response_item":
@@ -97,6 +106,14 @@ def normalize_codex_record(
         content_raw = payload.get("content")
         timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
         explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+        parent_message_id = _first_value(
+            payload.get("parent_message_id"), payload.get("parent_id"), payload.get("parentId"),
+            record.get("parent_message_id"), record.get("parent_id"), record.get("parentId"),
+        )
+        branch_id = _first_value(
+            payload.get("branch_id"), payload.get("branchId"), payload.get("branch"),
+            record.get("branch_id"), record.get("branchId"), record.get("branch"),
+        )
     elif record_type == "event_msg":
         is_event_message = True
         event_type = payload.get("type")
@@ -105,6 +122,14 @@ def normalize_codex_record(
             content_raw = payload.get("message") or payload.get("content")
             timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
             explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+            parent_message_id = _first_value(
+                payload.get("parent_message_id"), payload.get("parent_id"), payload.get("parentId"),
+                record.get("parent_message_id"), record.get("parent_id"), record.get("parentId"),
+            )
+            branch_id = _first_value(
+                payload.get("branch_id"), payload.get("branchId"), payload.get("branch"),
+                record.get("branch_id"), record.get("branchId"), record.get("branch"),
+            )
         elif event_type == "item_completed" and isinstance(payload.get("item"), dict):
             item = payload["item"]
             item_type = str(item.get("type") or "")
@@ -114,6 +139,14 @@ def normalize_codex_record(
             content_raw = item.get("content") or item.get("message")
             timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
             explicit_id = item.get("id") or item.get("message_id") or payload.get("id")
+            parent_message_id = _first_value(
+                item.get("parent_message_id"), item.get("parent_id"), item.get("parentId"),
+                payload.get("parent_message_id"), payload.get("parent_id"), payload.get("parentId"),
+            )
+            branch_id = _first_value(
+                item.get("branch_id"), item.get("branchId"), item.get("branch"),
+                payload.get("branch_id"), payload.get("branchId"), payload.get("branch"),
+            )
         else:
             return None
     elif record_type == "message":
@@ -121,6 +154,14 @@ def normalize_codex_record(
         content_raw = record.get("content") if "content" in record else payload.get("content")
         timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
         explicit_id = record.get("message_id") or record.get("id") or payload.get("id")
+        parent_message_id = _first_value(
+            record.get("parent_message_id"), record.get("parent_id"), record.get("parentId"),
+            payload.get("parent_message_id"), payload.get("parent_id"), payload.get("parentId"),
+        )
+        branch_id = _first_value(
+            record.get("branch_id"), record.get("branchId"), record.get("branch"),
+            payload.get("branch_id"), payload.get("branchId"), payload.get("branch"),
+        )
     elif payload.get("type") == "message":
         if _is_internal_user_message(payload):
             return None
@@ -128,6 +169,14 @@ def normalize_codex_record(
         content_raw = payload.get("content")
         timestamp = record.get("timestamp") or payload.get("timestamp") or record.get("event_time")
         explicit_id = payload.get("message_id") or payload.get("id") or record.get("message_id")
+        parent_message_id = _first_value(
+            payload.get("parent_message_id"), payload.get("parent_id"), payload.get("parentId"),
+            record.get("parent_message_id"), record.get("parent_id"), record.get("parentId"),
+        )
+        branch_id = _first_value(
+            payload.get("branch_id"), payload.get("branchId"), payload.get("branch"),
+            record.get("branch_id"), record.get("branchId"), record.get("branch"),
+        )
     else:
         return None
 
@@ -177,6 +226,8 @@ def normalize_codex_record(
         role=normalized_role,
         content=content,
         event_time=timestamp,
+        parent_message_id=parent_message_id,
+        branch_id=branch_id,
     )
 
 

@@ -115,6 +115,24 @@ class CodexRolloutTests(unittest.TestCase):
             self.assertEqual([item["role"] for item in records], ["user", "assistant"])
             self.assertEqual([item["content"] for item in records], ["旧格式用户消息", "新格式助手消息"])
 
+    def test_preserves_parent_and_branch_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "branched-rollout.jsonl"
+            write_lines(path, [
+                {"type": "session_meta", "payload": {"id": "branched", "cwd": "/synthetic/branch"}},
+                {"type": "response_item", "timestamp": "2026-01-02T13:10:00Z", "payload": {
+                    "type": "message", "role": "user", "id": "root", "content": "根消息",
+                    "branch_id": "branch-a",
+                }},
+                {"type": "response_item", "timestamp": "2026-01-02T13:10:01Z", "payload": {
+                    "type": "message", "role": "assistant", "id": "reply", "content": "分支回复",
+                    "parent_id": "root", "branch_id": "branch-a",
+                }},
+            ])
+            records = list(iter_codex_rollout(path))
+            self.assertEqual(records[1]["parent_message_id"], "root")
+            self.assertEqual(records[1]["branch_id"], "branch-a")
+
     def test_records_can_be_imported_through_evidence_layer(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -209,6 +227,7 @@ class ClaudeCodeProjectTests(unittest.TestCase):
             self.assertEqual(first["content"], "合成用户字符串消息")
             self.assertEqual(first["event_time"], "2026-01-02T11:00:01.123Z")
             self.assertEqual(second["message_id"], "msg-assistant-1")
+            self.assertEqual(second["parent_message_id"], "msg-user-1")
             self.assertEqual(second["content"], "合成助手文本块\n第二个文本块")
             self.assertEqual(second["event_time"], "2026-01-02T11:00:02.456Z")
             self.assertEqual(third["message_id"], "msg-user-blocks")
@@ -245,6 +264,11 @@ class ClaudeCodeProjectTests(unittest.TestCase):
                 result = store.search("用户文本块", source="claude-code")
                 self.assertEqual(len(result), 1)
                 self.assertEqual(result[0].role, "user")
+                row = store.connection.execute(
+                    "SELECT parent_message_id FROM messages WHERE message_id = ?",
+                    ("msg-assistant-1",),
+                ).fetchone()
+                self.assertEqual(row[0], "msg-user-1")
 
 
 if __name__ == "__main__":

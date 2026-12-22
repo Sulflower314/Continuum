@@ -81,6 +81,8 @@ class EvidenceStore:
                 message_time TEXT,
                 message_time_timezone TEXT,
                 message_time_precision TEXT,
+                parent_message_id TEXT,
+                branch_id TEXT,
                 source_path TEXT NOT NULL,
                 line_number INTEGER NOT NULL,
                 imported_at TEXT NOT NULL,
@@ -100,6 +102,8 @@ class EvidenceStore:
                 message_time TEXT,
                 message_time_timezone TEXT,
                 message_time_precision TEXT,
+                parent_message_id TEXT,
+                branch_id TEXT,
                 source_path TEXT NOT NULL,
                 line_number INTEGER NOT NULL,
                 imported_at TEXT NOT NULL,
@@ -151,6 +155,10 @@ class EvidenceStore:
             ("message_versions", "message_time", "TEXT"),
             ("message_versions", "message_time_timezone", "TEXT"),
             ("message_versions", "message_time_precision", "TEXT"),
+            ("messages", "parent_message_id", "TEXT"),
+            ("messages", "branch_id", "TEXT"),
+            ("message_versions", "parent_message_id", "TEXT"),
+            ("message_versions", "branch_id", "TEXT"),
             ("import_checkpoints", "prefix_hash", "TEXT NOT NULL DEFAULT ''"),
             ("archive_records", "status", "TEXT NOT NULL DEFAULT 'complete'"),
         ):
@@ -334,14 +342,14 @@ class EvidenceStore:
                     evidence_id, source, account, workspace, session_id, message_id, role,
                     content_hash, current_version, event_time_raw, event_time, event_time_timezone,
                     event_time_precision, message_time_raw, message_time, message_time_timezone,
-                    message_time_precision, source_path, line_number, imported_at, fts_rowid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    message_time_precision, parent_message_id, branch_id, source_path, line_number, imported_at, fts_rowid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (record.evidence_id, record.source, record.account, record.workspace, record.session_id,
                  record.message_id, record.role, record.content_hash, record.event_time_raw, record.event_time,
                  record.event_time_timezone, record.event_time_precision, record.message_time_raw, record.message_time,
-                 record.message_time_timezone, record.message_time_precision, record.source_path, record.line_number,
-                 record.imported_at, 0),
+                 record.message_time_timezone, record.message_time_precision, record.parent_message_id, record.branch_id,
+                 record.source_path, record.line_number, record.imported_at, 0),
             )
             self._insert_version(record, 1)
             cursor = db.execute("INSERT INTO messages_fts (evidence_id, content) VALUES (?, ?)", (record.evidence_id, record.content))
@@ -367,6 +375,8 @@ class EvidenceStore:
             and existing["message_time"] == record.message_time
             and existing["message_time_timezone"] == record.message_time_timezone
             and existing["message_time_precision"] == record.message_time_precision
+            and existing["parent_message_id"] == record.parent_message_id
+            and existing["branch_id"] == record.branch_id
         )
         if existing["content_hash"] == record.content_hash and same_metadata:
             return False, True
@@ -378,12 +388,14 @@ class EvidenceStore:
             """
             UPDATE messages SET role = ?, content_hash = ?, current_version = ?, event_time_raw = ?, event_time = ?,
                 event_time_timezone = ?, event_time_precision = ?, message_time_raw = ?, message_time = ?,
-                message_time_timezone = ?, message_time_precision = ?, source_path = ?, line_number = ?,
+                message_time_timezone = ?, message_time_precision = ?, parent_message_id = ?, branch_id = ?,
+                source_path = ?, line_number = ?,
                 imported_at = ?, fts_rowid = ? WHERE evidence_id = ?
             """,
             (record.role, record.content_hash, version, record.event_time_raw, record.event_time, record.event_time_timezone,
              record.event_time_precision, record.message_time_raw, record.message_time, record.message_time_timezone,
-             record.message_time_precision, record.source_path, record.line_number, record.imported_at, cursor.lastrowid,
+             record.message_time_precision, record.parent_message_id, record.branch_id, record.source_path,
+             record.line_number, record.imported_at, cursor.lastrowid,
              record.evidence_id),
         )
         if commit:
@@ -396,13 +408,13 @@ class EvidenceStore:
             INSERT INTO message_versions (
                 evidence_id, version, content_hash, content, event_time_raw, event_time, event_time_timezone,
                 event_time_precision, message_time_raw, message_time, message_time_timezone, message_time_precision,
-                source_path, line_number, imported_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                parent_message_id, branch_id, source_path, line_number, imported_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (record.evidence_id, version, record.content_hash, record.content, record.event_time_raw, record.event_time,
              record.event_time_timezone, record.event_time_precision, record.message_time_raw, record.message_time,
-             record.message_time_timezone, record.message_time_precision, record.source_path, record.line_number,
-             record.imported_at),
+             record.message_time_timezone, record.message_time_precision, record.parent_message_id, record.branch_id,
+             record.source_path, record.line_number, record.imported_at),
         )
 
     def archive_record(
@@ -489,7 +501,8 @@ class EvidenceStore:
             try:
                 rows = self._db().execute(
                     f"""SELECT messages.evidence_id, messages.source, messages.session_id, messages.role,
-                        messages_fts.content, messages.event_time, messages.event_time_raw
+                        messages_fts.content, messages.event_time, messages.event_time_raw,
+                        messages.parent_message_id, messages.branch_id
                         FROM messages_fts JOIN messages ON messages.fts_rowid = messages_fts.rowid
                         WHERE {' AND '.join(fts_conditions)} ORDER BY messages.{time_column} IS NULL, messages.{time_column}, messages.evidence_id""",
                     fts_parameters,
@@ -510,7 +523,8 @@ class EvidenceStore:
             like_parameters.append(end_time)
         like_rows = self._db().execute(
             f"""SELECT messages.evidence_id, messages.source, messages.session_id, messages.role,
-                message_versions.content, messages.event_time, messages.event_time_raw
+                message_versions.content, messages.event_time, messages.event_time_raw,
+                messages.parent_message_id, messages.branch_id
                 FROM messages JOIN message_versions ON message_versions.evidence_id = messages.evidence_id
                 AND message_versions.version = messages.current_version
                 WHERE {' AND '.join(like_conditions)}
