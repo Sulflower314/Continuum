@@ -1,9 +1,10 @@
-"""发现并增量导入本机的 Codex 与 Claude Code 会话文件。"""
+"""发现并导入本机的 AI 会话文件。"""
 
 from __future__ import annotations
 
 import hashlib
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -12,11 +13,13 @@ from continuum.evidence.models import ImportReport
 from continuum.evidence.store import EvidenceStore, _file_prefix_hasher
 
 from .claude_code import normalize_claude_record, iter_claude_code_project
+from .chatgpt_export import SOURCE as CHATGPT_SOURCE, is_conversations_file, read_chatgpt_records
 from .codex import normalize_codex_record, iter_codex_rollout
 from .common import parse_json_line
+from .local_history import LOCAL_HISTORY_DIRS, history_glob, read_history_records
 
 CLAUDE_SOURCE = "claude-code"
-SUPPORTED_SOURCES = ("codex", CLAUDE_SOURCE)
+SUPPORTED_SOURCES = ("codex", CLAUDE_SOURCE, *LOCAL_HISTORY_DIRS, CHATGPT_SOURCE)
 
 
 def _home_directory() -> Path:
@@ -32,18 +35,37 @@ def default_session_roots(source: str) -> tuple[Path, ...]:
     if source == CLAUDE_SOURCE:
         config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or _home_directory() / ".claude").expanduser()
         return (config_dir / "projects",)
+    if source == "deepseek-harness" and os.environ.get("DSH_HOME"):
+        return (Path(os.environ["DSH_HOME"]).expanduser() / "sessions",)
+    if source in LOCAL_HISTORY_DIRS:
+        return (_home_directory() / LOCAL_HISTORY_DIRS[source],)
     raise ValueError(f"不支持的会话来源: {source}")
 
 
 def discover_session_files(source: str, roots: Iterable[Path | str] | None = None) -> list[Path]:
     """递归发现来源目录下的 JSONL 会话文件并按路径排序。"""
+    if source == CHATGPT_SOURCE:
+        if roots is None:
+            raise ValueError("ChatGPT 导出需要 --root 指定 ZIP 或已解压的目录")
+        exports: set[Path] = set()
+        for root in map(Path, roots):
+            path = root.expanduser()
+            if path.is_file() and (path.suffix.casefold() == ".zip" or is_conversations_file(path.name)):
+                exports.add(path.resolve())
+            elif path.is_dir():
+                exports.update(file.resolve() for file in path.rglob("*.json") if is_conversations_file(file.name))
+        return sorted(exports, key=lambda file: str(file).casefold())
     search_roots = tuple(Path(root).expanduser() for root in roots) if roots is not None else default_session_roots(source)
     files: dict[str, Path] = {}
+    pattern = history_glob(source)
     for root in search_roots:
         if root.is_file():
-            candidates = (root,) if root.suffix.lower() == ".jsonl" else ()
+            accepted = root.suffix.lower() == ".jsonl" or (
+                source == "deepseek-harness" and root.name.casefold().endswith(".jsonl.zstd")
+            )
+            candidates = (root,) if accepted else ()
         elif root.is_dir():
-            candidates = root.rglob("*.jsonl")
+            candidates = root.rglob(pattern)
         else:
             candidates = ()
         for path in candidates:
@@ -60,6 +82,12 @@ def iter_session_records(path: Path | str, source: str, *, account: str = "local
         return
     if source == CLAUDE_SOURCE:
         yield from iter_claude_code_project(path, account=account)
+        return
+    if source in LOCAL_HISTORY_DIRS:
+        yield from (record for _, record in read_history_records(Path(path), source, account) if record is not None)
+        return
+    if source == CHATGPT_SOURCE:
+        yield from (record for _, record in read_chatgpt_records(Path(path), account) if record is not None)
         return
     raise ValueError(f"不支持的会话来源: {source}")
 
@@ -222,6 +250,20 @@ def _import_session_file(
     dry_run: bool,
 ) -> ImportReport:
     try:
+        if source in LOCAL_HISTORY_DIRS or source == CHATGPT_SOURCE:
+            reader = read_chatgpt_records(path, account) if source == CHATGPT_SOURCE else read_history_records(path, source, account)
+            parsed = list(reader)
+            records = [(line, record) for line, record in parsed if record is not None]
+            parse_failed = len(parsed) - len(records)
+            report = import_records(
+                (record for _, record in records),
+                archive_dir, index_db, source_path=path, source=source, dry_run=dry_run,
+                line_numbers=(line for line, _ in records),
+            )
+            return replace(
+                report, files_seen=1, failed_count=report.failed_count + parse_failed,
+                parse_failed_lines=parse_failed,
+            )
         file_size = path.stat().st_size
         if not dry_run:
             start_offset, start_line, completed, _ = _load_checkpoint(path, source, account, file_size, index_db, archive_dir)
@@ -309,6 +351,8 @@ def import_session_files(
         root_failures.append(_empty_file_report(dry_run, unauthorized=True))
     except OSError:
         paths = []
+        root_failures.append(_empty_file_report(dry_run, unreadable=True))
+    if source == CHATGPT_SOURCE and not paths and not root_failures:
         root_failures.append(_empty_file_report(dry_run, unreadable=True))
     reports = [
         _import_session_file(

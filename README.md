@@ -90,6 +90,14 @@ ctm timeline compare monthly-2026-01-event-v1 monthly-2026-01-event-v2 --json
 
 `--root` 可以重复指定会话文件或目录。数据库和原始证据档案默认写入 `CONTINUUM_DATA_DIR`，也可以用 `--database` 和 `--archive-dir` 分别覆盖。导入器按来源、账号和文件保存检查点，追加运行只处理新增部分。JSON 报告按来源列出解析失败、不可读、未授权和缺少消息时间的统计。`sessions coverage --json` 输出 Issue #6 的客户端覆盖矩阵。
 
+还可以单独选用 `--source codebuddy`、`workbuddy`、`antigravity`、`antigravity-cli` 或 `deepseek-harness` 导入这些客户端的本地可见文本。反重力读取本地 transcript，DSH 的压缩会话需要带 Zstandard 支持的 Node.js。重新运行会按来源、账号和消息 ID 去重。默认的 `--source all` 仍扫描 Codex 和 Claude Code 的会话根。
+
+ChatGPT 网页历史通过官方导出包接入。收到文件后，可先预览 ZIP 或已解压目录中的会话。导入器只读取 `conversations.json` 和带编号的会话 JSON。
+
+```powershell
+.\.venv\Scripts\ctm sessions import --source chatgpt --root 'D:\Exports\chatgpt-export.zip' --dry-run --json
+```
+
 ## 设计边界
 
 - 原始证据负责保存可复核来源，任务库负责保存当前状态和事件日志。

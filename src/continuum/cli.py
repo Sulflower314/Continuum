@@ -13,7 +13,7 @@ from typing import Sequence
 from . import __version__
 from .tasks import TaskStore, TaskStatus, TaskStoreError
 from .evidence.models import ImportReport
-from .sessions.discovery import import_session_files, normalize_source
+from .sessions.discovery import SUPPORTED_SOURCES, import_session_files, normalize_source
 from .sessions.coverage import default_coverage_report
 from .memory import MemoryStatus, MemoryStore
 from .memory.backend import DisabledMemoryBackend, HindsightMemoryBackend
@@ -105,8 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
     transports = gateway.add_subparsers(dest="transport", required=True)
     mcp = transports.add_parser("mcp", help="通过 stdio 提供 MCP 任务工具。")
     mcp.add_argument("--actor", required=True, help="记录在任务事件里的调用者。")
-    mcp.add_argument("--project-id", required=True, help="此实例可访问的项目。")
-    mcp.add_argument("--allow-write", action="store_true", help="授权此实例修改任务。")
+    mcp.add_argument("--project-id", required=True, help="此实例的主项目。")
+    mcp.add_argument("--read-all-projects", action="store_true", help="授权查看整个任务库。")
+    mcp.add_argument("--allow-write", action="store_true", help="授权此实例修改主项目的任务。")
     mcp.add_argument("--allow-memory", action="store_true", help="授权此实例读取语义记忆。")
     mcp.add_argument("--memory-scope", action="append", default=[], help="授权的记忆 scope，可重复指定。")
     mcp.add_argument("--memory-purpose", action="append", default=[], help="授权的召回用途，可重复指定。")
@@ -116,10 +117,10 @@ def build_parser() -> argparse.ArgumentParser:
     http.add_argument("--port", type=int, default=8765, help="本机端口，0 表示自动分配。")
     sessions = task_parser.add_parser("sessions", help="发现和导入本地 Agent 会话。")
     session_commands = sessions.add_subparsers(dest="sessions_command")
-    session_import = session_commands.add_parser("import", help="导入 Codex 或 Claude Code 会话。")
+    session_import = session_commands.add_parser("import", help="导入本地 AI 会话。")
     session_import.add_argument(
         "--source",
-        choices=("all", "codex", "claude", "claude-code", "claude_code"),
+        choices=("all", "claude", "claude_code", *SUPPORTED_SOURCES),
         default="all",
         help="会话来源，默认导入 Codex 和 Claude Code。",
     )
@@ -217,6 +218,9 @@ def _run_session_import(args: argparse.Namespace) -> int:
         sources = ("codex", "claude-code")
     else:
         sources = (normalize_source(args.source),)
+    if args.source == "chatgpt" and not args.root:
+        print("请用 --root 指定 ChatGPT 导出的 ZIP 文件或解压目录。", file=sys.stderr)
+        return 2
     data_dir = args.data_dir or Path(os.environ.get("CONTINUUM_DATA_DIR") or Path.home() / ".continuum")
     database = args.database or data_dir / "evidence.db"
     archive_dir = args.archive_dir or data_dir / "archive"
@@ -356,12 +360,12 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     next_action=arguments.next_action,
                     owner=arguments.owner,
                     evidence_refs=arguments.evidence_ref,
-                ).to_dict()
+                ).to_view()
             elif arguments.task_command == "get":
-                result = store.get_task(arguments.task_id).to_dict()
+                result = store.get_task(arguments.task_id).to_view()
             elif arguments.task_command == "list":
                 result = [
-                    task.to_dict()
+                    task.to_view()
                     for task in store.list_tasks(
                         project_id=arguments.project_id,
                         status=arguments.status,
@@ -397,7 +401,7 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     reason=arguments.reason,
                     evidence_refs=arguments.evidence_ref,
                     **update_values,
-                ).to_dict()
+                ).to_view()
             elif arguments.task_command == "transition":
                 result = store.transition_task(
                     arguments.task_id,
@@ -413,7 +417,7 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                         if arguments.next_action is not None
                         else {}
                     ),
-                ).to_dict()
+                ).to_view()
             else:
                 result = store.reopen_task(
                     arguments.task_id,
@@ -421,7 +425,7 @@ def _run_task_command(arguments: argparse.Namespace) -> int:
                     actor=arguments.actor,
                     reason=arguments.reason,
                     evidence_refs=arguments.evidence_ref,
-                ).to_dict()
+                ).to_view()
     except TaskStoreError as error:
         print(f"错误: {error}", file=sys.stderr)
         return 2

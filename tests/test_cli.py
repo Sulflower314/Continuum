@@ -51,7 +51,7 @@ class TaskCliTests(unittest.TestCase):
         result = self.run_task("update", "t", "--next-action", "复审")
         self.assertEqual((result["revision"], result["next_action"]), (2, "复审"))
         with TaskStore(self.database) as store:
-            self.assertEqual(store.get_task("t").to_dict(), result)
+            self.assertEqual(store.get_task("t").to_view(), result)
 
     def test_complete_with_verification(self) -> None:
         result = self.run_task("transition", "t", "completed", "--verification", "tests passed")

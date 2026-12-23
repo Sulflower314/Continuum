@@ -43,6 +43,26 @@ class TaskStateTests(unittest.TestCase):
                 self.assertEqual(reopened.get_task("task-1"), task)
                 self.assertEqual(len(reopened.list_events("task-1")), 1)
 
+    def test_task_display_name_uses_the_current_progress_and_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            with TaskStore(Path(temp) / "tasks.db") as store:
+                planned = store.create_task("task-1", "example-project", "核对说明", actor="user")
+                active = store.transition_task(
+                    "task-1", "in_progress", expected_revision=1, actor="user",
+                )
+                completed = store.transition_task(
+                    "task-1", "completed", expected_revision=2, actor="user", verification="已核对说明",
+                )
+                for task, label in ((planned, "planned"), (active, "active"), (completed, "completed")):
+                    self.assertRegex(
+                        task.display_name,
+                        rf"^ctm-{label}-\d{{8}}T\d{{6}}-example_project-v{task.revision}$",
+                    )
+                    self.assertEqual(task.to_view()["task_id"], "task-1")
+                handoff = store.get_handoff("task-1").to_dict()
+                self.assertEqual(handoff["task"]["display_name"], completed.display_name)
+                self.assertNotIn("display_name", handoff["events"][-1]["after"])
+
     def test_create_retry_is_idempotent_and_conflicts_on_different_parameters(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             with self.open_store(Path(temp)) as store:

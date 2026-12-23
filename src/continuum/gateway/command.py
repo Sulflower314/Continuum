@@ -25,6 +25,7 @@ def run_gateway(arguments: argparse.Namespace) -> int:
 
             principal = Principal(
                 actor=arguments.actor, project_id=arguments.project_id, can_write=arguments.allow_write,
+                read_all_projects=arguments.read_all_projects,
                 can_read_memory=arguments.allow_memory, can_read_restricted=arguments.allow_restricted,
                 allowed_memory_scopes=arguments.memory_scope, allowed_purposes=arguments.memory_purpose,
             )

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
@@ -16,6 +18,15 @@ class TaskStatus(StrEnum):
     NEEDS_USER = "needs_user"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+
+
+_DISPLAY_STATUSES = {
+    TaskStatus.TODO: "planned",
+    TaskStatus.IN_PROGRESS: "active",
+    TaskStatus.BLOCKED: "active",
+    TaskStatus.NEEDS_USER: "active",
+    TaskStatus.COMPLETED: "completed",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,22 @@ class Task:
     revision: int
     created_at: str
     updated_at: str
+
+    @property
+    def display_name(self) -> str | None:
+        status = _DISPLAY_STATUSES.get(self.status)
+        if status is None:
+            return None
+        try:
+            saved_at = datetime.fromisoformat(self.updated_at).astimezone()
+        except ValueError:
+            return None
+        project = re.sub(r"[^a-z0-9]+", "_", self.project_id.casefold()).strip("_") or "project"
+        return f"ctm-{status}-{saved_at:%Y%m%dT%H%M%S}-{project}-v{self.revision}"
+
+    def to_view(self) -> dict[str, Any]:
+        """记录对外的显示名称，保持任务事件的快照结构。"""
+        return {**self.to_dict(), "display_name": self.display_name}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,7 +123,7 @@ class Handoff:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
-            "task": self.task.to_dict(),
+            "task": self.task.to_view(),
             "events": [event.to_dict() for event in self.events],
             "decisions": [event.to_dict() for event in self.decisions],
             "has_more_events": self.has_more_events,

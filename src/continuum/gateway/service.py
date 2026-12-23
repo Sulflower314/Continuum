@@ -43,6 +43,7 @@ class Principal(Input):
     actor: Identifier
     project_id: Identifier
     can_write: bool = False
+    read_all_projects: bool = False
     can_read_memory: bool = False
     can_read_restricted: bool = False
     can_review_memory: bool = False
@@ -100,7 +101,7 @@ class Operation:
 
 
 OPERATIONS = {
-    "list_tasks": Operation(ListTasks, "List tasks in the configured project."),
+    "list_tasks": Operation(ListTasks, "List tasks in the caller's allowed projects."),
     "get_task": Operation(TaskId, "Read the current task snapshot and revision."),
     "handoff_task": Operation(HandoffTask, "Read a task snapshot, recent events, and a page of recorded decisions."),
     "create_task": Operation(
@@ -167,7 +168,7 @@ class TaskGateway:
             with TaskStore(self.database) as store:
                 return self._call(store, principal, name, values)
         except TaskNotFoundError as exc:
-            raise GatewayError(404, "task_not_found", "Task not found in this project.") from exc
+            raise GatewayError(404, "task_not_found", "Task not found in the allowed projects.") from exc
         except RevisionConflictError as exc:
             raise GatewayError(
                 409, "revision_conflict", "Refresh the task before retrying.",
@@ -192,7 +193,8 @@ class TaskGateway:
 
     def _call(self, store: TaskStore, principal: Principal, name: str, values: dict[str, Any]) -> Any:
         if name == "list_tasks":
-            return [task.to_dict() for task in store.list_tasks(project_id=principal.project_id, **values)]
+            project_id = None if principal.read_all_projects else principal.project_id
+            return [task.to_view() for task in store.list_tasks(project_id=project_id, **values)]
         if name == "create_task":
             # 创建键只在项目内重用。后续查询和 CLI 使用返回的持久任务 ID。
             identity = json.dumps([principal.project_id, values.pop("request_id")], ensure_ascii=True).encode("ascii")
@@ -200,17 +202,19 @@ class TaskGateway:
             try:
                 return store.create_task(
                     task_id, project_id=principal.project_id, actor=principal.actor, **values,
-                ).to_dict()
+                ).to_view()
             except DuplicateTaskError:
                 self._require_project(principal, store.get_task(task_id))
                 raise
 
-        current = self._require_project(principal, store.get_task(values["task_id"]))
+        current = store.get_task(values["task_id"])
+        if OPERATIONS[name].writes or not principal.read_all_projects:
+            self._require_project(principal, current)
         if name == "get_task":
-            return current.to_dict()
+            return current.to_view()
         if name == "handoff_task":
             values.setdefault("decision_limit", DEFAULT_DECISION_LIMIT)
             return store.get_handoff(**values).to_dict()
         if name == "update_task":
-            return store.update_task(actor=principal.actor, **values).to_dict()
-        return store.transition_task(actor=principal.actor, **values).to_dict()
+            return store.update_task(actor=principal.actor, **values).to_view()
+        return store.transition_task(actor=principal.actor, **values).to_view()

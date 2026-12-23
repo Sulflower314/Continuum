@@ -6,13 +6,13 @@
 python -m pip install ".[gateway]"
 ```
 
-两个入口使用同一任务数据库。记忆网关额外使用只读证据库和独立的语义记忆库。示例将合成任务放在系统临时目录，真实数据库请显式指定仓库外的路径。调用者绑定一个项目，默认只读，记忆读取和任务写入都需要显式开启。
+两个入口使用同一任务数据库。记忆网关额外使用只读证据库和独立的语义记忆库。示例将合成任务放在系统临时目录，真实数据库请显式指定仓库外的路径。调用者配置一个主项目，默认只读，可以显式授权读取整个任务库。
 
 创建时提供项目内唯一的 `request_id`。同一个调用者用原参数重试会拿回同一任务的最新快照。后续操作使用创建响应中的 `task_id`。这个 ID 可直接用于 MCP、HTTP 和本地任务 CLI。已存在的任务继续使用其原有 ID。
 
 ## MCP 客户端
 
-Windows 下可将下列进程配置加入支持 MCP stdio 的客户端。将可执行文件和数据库路径换为本机值。需要写入任务的客户端才配置 `--allow-write`。每个客户端使用独立的 `--actor`，访问接续任务的客户端使用相同的 `--project-id`。
+Windows 下可将下列进程配置加入支持 MCP stdio 的客户端。将可执行文件和数据库路径换为本机值。每个客户端使用独立的 `--actor`。配置 `--read-all-projects` 后，客户端可以凭编号查询任务库中任一项目的任务。配置 `--allow-write` 后可修改主项目的任务。HTTP 调用者可以通过 `read_all_projects` 设置同样的读取权限。
 
 ```json
 {
@@ -21,7 +21,8 @@ Windows 下可将下列进程配置加入支持 MCP stdio 的客户端。将可�
       "command": "C:/path/to/venv/Scripts/ctm.exe",
       "args": [
         "gateway", "--db", "C:/path/outside/repo/tasks.db",
-        "mcp", "--project-id", "demo", "--actor", "mcp-agent", "--allow-write"
+        "mcp", "--project-id", "demo", "--read-all-projects",
+        "--actor", "mcp-agent"
       ]
     }
   }
@@ -29,6 +30,8 @@ Windows 下可将下列进程配置加入支持 MCP stdio 的客户端。将可�
 ```
 
 MCP 通过 stdio 接收调用。应由你控制的客户端配置启动参数，并通过操作系统保护数据库文件。工具不能从请求参数里覆盖身份和项目。
+
+查询结果的 `display_name` 使用 `ctm-<status>-<YYYYMMDDTHHMMSS>-<project_name>-v<revision>`，时间取最后保存的本地时间。`completed` 是已完成，`active` 是正在做，`planned` 是将来要做。项目名里的多个单词用下划线分隔，例如 `ctm-completed-20260101T120000-demo_web-v4`。接续时用 `task_id`。
 
 ## 本地 HTTP 客户端
 
@@ -98,7 +101,7 @@ Remove-Job -Job $ctmJob
 1. 第一个客户端调用 `create_task`，将结果中的 `task_id` 交给接续人。用 `update_task` 记录进展和决策，用 `transition_task` 写入阻塞理由和下一步。
 2. 第二个客户端调用 `handoff_task`，查看任务、阻塞、下一步、近期事件和决策。以返回的 `task.revision` 作为写入时的 `expected_revision`。
 3. 工作恢复后转换为 `in_progress`，完成时提供可复核的验证结果。需要记录用户明确确认时，由用户执行现有的本地 `ctm task transition ... completed --user-confirmed` 命令。
-4. 遇到 `revision_conflict` 时，重新读任务与事件，再决定如何调整这次更新。HTTP 返回 409，MCP 工具返回 `isError`。两者都在 `error.actual_revision` 提供最新 revision。同项目的只读调用者可以交接阅读，跨项目任务返回 `task_not_found`。
+4. 遇到 `revision_conflict` 时，重新读任务与事件，再决定如何调整这次更新。HTTP 返回 409，MCP 工具返回 `isError`。两者都在 `error.actual_revision` 提供最新 revision。只读调用者可以凭编号读取已授权项目的交接，未授权项目返回 `task_not_found`。
 
 网关默认返回最近 20 条决策，`decision_limit` 可设为 1 到 100。需要读更早的决策时，将响应中的 `next_decisions_before_revision` 传作下次调用的 `decisions_before_revision`。`next_decisions_before_revision` 为 `null` 时已读完。每页内部按 revision 升序排列。最近事件的窗口由 `recent_limit` 单独控制。
 

@@ -79,13 +79,15 @@ class GatewayTests(unittest.TestCase):
         with patch.dict(os.environ, env):
             yield path
 
-    def mcp_parameters(self, *, write=True):
+    def mcp_parameters(self, *, write=True, read_all_projects=False):
         args = [
             "-m", "continuum.cli", "gateway", "--db", str(self.db), "mcp",
             "--project-id", "demo", "--actor", "mcp-agent",
         ]
         if write:
             args.append("--allow-write")
+        if read_all_projects:
+            args.append("--read-all-projects")
         return StdioServerParameters(
             command=sys.executable,
             args=args,
@@ -199,6 +201,39 @@ class GatewayTests(unittest.TestCase):
 
         asyncio.run(read_only())
         self.assertFalse(self.db.exists())
+
+    def test_stdio_can_read_all_projects_and_write_only_the_primary_project(self):
+        with TaskStore(self.db) as store:
+            store.create_task("primary-task", "demo", "主项目", actor="user")
+            store.create_task("shared-task", "shared", "额外可读项目", actor="user")
+
+        async def check():
+            params = self.mcp_parameters(read_all_projects=True)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    handoff = await session.call_tool("handoff_task", {"task_id": "shared-task"})
+                    self.assertFalse(handoff.isError)
+                    self.assertEqual(handoff.structuredContent["result"]["task"]["project_id"], "shared")
+
+                    listed = await session.call_tool("list_tasks", {})
+                    self.assertFalse(listed.isError)
+                    self.assertEqual(
+                        {item["task_id"] for item in listed.structuredContent["result"]},
+                        {"primary-task", "shared-task"},
+                    )
+                    limited = await session.call_tool("list_tasks", {"limit": 1})
+                    self.assertEqual(len(limited.structuredContent["result"]), 1)
+
+                    update = {"expected_revision": 1, "next_action": "复查"}
+                    denied = await session.call_tool("update_task", {"task_id": "shared-task", **update})
+                    self.assertTrue(denied.isError)
+                    self.assertEqual(denied.structuredContent["error"]["code"], "task_not_found")
+                    changed = await session.call_tool("update_task", {"task_id": "primary-task", **update})
+                    self.assertFalse(changed.isError)
+                    self.assertEqual(changed.structuredContent["result"]["revision"], 2)
+
+        asyncio.run(check())
 
     def test_creation_keys_are_project_local_and_stable_across_restart(self):
         request = {"request_id": "demo-1", "goal": "交接"}
