@@ -183,10 +183,12 @@ def build_parser() -> argparse.ArgumentParser:
     from .obsidian.cli import add_obsidian_parser
     from .timeline.cli import add_timeline_parser
     from .maintenance_cli import add_maintenance_parser
+    from .sync.cli import add_sync_parser
 
     add_obsidian_parser(task_parser)
     add_timeline_parser(task_parser)
     add_maintenance_parser(task_parser)
+    add_sync_parser(task_parser)
     return parser
 
 
@@ -284,6 +286,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .maintenance_cli import run_maintenance_command
 
         return run_maintenance_command(arguments)
+    if arguments.command == "sync":
+        from .sync.cli import run_sync_command
+
+        return run_sync_command(arguments)
     return 0
 
 

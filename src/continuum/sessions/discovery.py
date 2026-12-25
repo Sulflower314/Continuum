@@ -271,6 +271,43 @@ def _existing_codex_jsonl_sessions(index_db: Path | str) -> set[str]:
         return set()
 
 
+def _stat_signature(path: Path, source: str) -> tuple[int, int, str]:
+    """为整文件解析来源构造快速跳过指纹（尺寸 + mtime_ns + 关联元数据文件）。"""
+    effective = path
+    parts: list[str] = []
+    if source in {"antigravity", "antigravity-cli"} and path.name == "transcript.jsonl":
+        full_candidate = path.with_name("transcript_full.jsonl")
+        if full_candidate.is_file():
+            effective = full_candidate
+        if len(path.parents) >= 5 and path.parent.name == "logs" and path.parents[1].name == ".system_generated" and path.parents[3].name == "brain":
+            summary_db = path.parents[4] / "conversation_summaries.db"
+            if summary_db.is_file():
+                s_stat = summary_db.stat()
+                parts.append(f"summary:{s_stat.st_size}:{s_stat.st_mtime_ns}")
+    stat = effective.stat()
+    parts.insert(0, f"stat:{effective.name}:{stat.st_size}:{stat.st_mtime_ns}")
+    return stat.st_size, stat.st_mtime_ns, "|".join(parts)
+
+
+def _cached_stat_duplicate_count(
+    path: Path, source: str, account: str, index_db: Path | str, archive_dir: Path | str, signature: str
+) -> int | None:
+    """若文件 stat 指纹未变，返回上次已见消息数（供快速跳过并保留准确的 duplicates 计数）；否则返回 None。"""
+    key = _checkpoint_key(path, source, account)
+    with EvidenceStore(index_db, archive_dir) as store:
+        checkpoint = store.get_checkpoint(key)
+    if checkpoint is None or not bool(checkpoint["completed"]):
+        return None
+    stored = str(checkpoint["prefix_hash"] or "")
+    prefix = f"{signature}|msgs="
+    if stored.startswith(prefix):
+        try:
+            return max(0, int(stored[len(prefix) :]))
+        except ValueError:
+            return 0
+    return None
+
+
 def _import_session_file(
     path: Path,
     source: str,
@@ -282,6 +319,11 @@ def _import_session_file(
 ) -> ImportReport:
     try:
         if source == "codex" and is_codex_history_sqlite(path):
+            file_size, mtime_ns, signature = _stat_signature(path, source)
+            if not dry_run:
+                cached_msgs = _cached_stat_duplicate_count(path, source, account, index_db, archive_dir, signature)
+                if cached_msgs is not None:
+                    return replace(_empty_file_report(False), duplicates=cached_msgs)
             skip_ids = _existing_codex_jsonl_sessions(index_db)
             sqlite_records = list(iter_codex_sqlite_history(path, account=account, skip_session_ids=skip_ids))
             report = import_records(
@@ -292,8 +334,18 @@ def _import_session_file(
                 source=source,
                 dry_run=dry_run,
             )
+            if not dry_run:
+                _save_checkpoint(
+                    path, source, account, index_db, archive_dir,
+                    file_size, mtime_ns, file_size, f"{signature}|msgs={report.messages_seen}",
+                )
             return replace(report, files_seen=1)
         if source in LOCAL_HISTORY_DIRS or source == CHATGPT_SOURCE:
+            file_size, mtime_ns, signature = _stat_signature(path, source)
+            if not dry_run:
+                cached_msgs = _cached_stat_duplicate_count(path, source, account, index_db, archive_dir, signature)
+                if cached_msgs is not None:
+                    return replace(_empty_file_report(False), duplicates=cached_msgs)
             reader = read_chatgpt_records(path, account) if source == CHATGPT_SOURCE else read_history_records(path, source, account)
             parsed = list(reader)
             records = [(line, record) for line, record in parsed if record is not None]
@@ -303,6 +355,11 @@ def _import_session_file(
                 archive_dir, index_db, source_path=path, source=source, dry_run=dry_run,
                 line_numbers=(line for line, _ in records),
             )
+            if not dry_run:
+                _save_checkpoint(
+                    path, source, account, index_db, archive_dir,
+                    file_size, mtime_ns, file_size, f"{signature}|msgs={report.messages_seen}",
+                )
             return replace(
                 report, files_seen=1, failed_count=report.failed_count + parse_failed,
                 parse_failed_lines=parse_failed,

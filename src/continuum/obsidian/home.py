@@ -592,6 +592,9 @@ def generate_task_home(
     timeline_index = generated / "报告" / "时间线" / "00 索引.md"
     if timeline_index.is_file():
         view_links.insert(0, "[[报告/时间线/00 索引|时间线报告索引]]")
+    control_panel = generated / VIEW_DIR_NAME / "控制面板.md"
+    if control_panel.is_file():
+        view_links.insert(0, f"[[{VIEW_DIR_NAME}/控制面板|🎛️ 同步控制面板]]")
     if memory_ready:
         view_links.append(f"[[{_MEMORY_REVIEW_FILENAME[:-3]}|记忆审核队列]]")
     home_text = _render_task_home_prepared(

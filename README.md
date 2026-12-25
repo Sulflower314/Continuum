@@ -112,3 +112,5 @@ ChatGPT 网页历史通过官方导出包接入。收到文件后，可先预览
 语义记忆的本地审核命令和网关权限见 [`docs/memory.md`](docs/memory.md)。真实 Hindsight 服务只在显式配置 `--hindsight-url` 后使用，离线验收结论见 [`docs/memory-evaluation.md`](docs/memory-evaluation.md)。
 
 本地 MCP 和 HTTP 网关的安装、客户端配置与接续示例见[本地任务网关](docs/local-task-gateway.md)。
+
+一键同步、每 15 分钟定时自动同步（含每日首次开机 AI 复盘）与 Obsidian 双向控制面板见[同步与控制面板](docs/sync.md)。
