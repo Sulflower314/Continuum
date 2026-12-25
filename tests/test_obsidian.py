@@ -119,13 +119,15 @@ class RenderTaskHomeTests(unittest.TestCase):
     def test_empty_home_contains_overview_and_all_status_groups(self) -> None:
         content = render_task_home([], generated_at=GENERATED_AT)
 
-        self.assertTrue(content.startswith("<!-- continuum:task-home:v1 sha256="))
-        self.assertIn("# Continuum 任务首页", content)
-        self.assertIn(f"- 生成时间：{GENERATED_AT}", content)
-        self.assertIn("- 最近更新时间：无", content)
-        self.assertIn("- 任务总数：0", content)
-        self.assertIn("## 阻塞信息\n\n- 无", content)
-        self.assertIn("## 下一步行动\n\n- 无", content)
+        self.assertTrue(content.startswith("---\n"))
+        self.assertIn("continuum_kind: task-home\n", content)
+        self.assertIn("continuum_sha256: ", content)
+        self.assertNotIn("<!-- continuum:", content)
+        self.assertIn("# Continuum 指挥中心", content)
+        self.assertIn(f"UTC：`{GENERATED_AT}`", content)
+        self.assertIn("最近更新 无", content)
+        self.assertIn("任务总数：0", content)
+        self.assertIn("当前没有阻塞或待推进的活跃任务", content)
         labels = {
             TaskStatus.TODO: "待办",
             TaskStatus.IN_PROGRESS: "进行中",
@@ -135,7 +137,6 @@ class RenderTaskHomeTests(unittest.TestCase):
             TaskStatus.CANCELLED: "已取消",
         }
         for status in TaskStatus:
-            self.assertIn(f"| {labels[status]}（{status.value}） | 0 |", content)
             self.assertIn(f"### {labels[status]}（{status.value}，0）", content)
         self.assertTrue(content.endswith("\n"))
         self.assertNotIn("\r", content)
@@ -227,33 +228,24 @@ class RenderTaskHomeTests(unittest.TestCase):
 
         content = render_task_home(handoffs, generated_at=GENERATED_AT)
 
-        self.assertIn("- 任务总数：6", content)
-        self.assertIn("- 最近更新时间：2026-12-22T06:30:00+00:00", content)
+        self.assertIn("任务总数：6", content)
+        self.assertIn("task_count: 6", content)
         for status in TaskStatus:
             self.assertIn(f"（{status.value}，1）", content)
         for expected in (
-            "goal：整理中文任务首页",
-            "task_id：任务-阻塞",
-            "project_id：项目-乙",
-            "status：blocked（已阻塞）",
-            "revision：2",
-            "updated_at：2026-12-22T06:30:00+00:00",
-            "owner：小陈",
-            "next_action：联系接口负责人",
-            "blocker：等待外部接口开放",
-            "actor 审核代理",
-            "原因：等待外部接口开放",
-            "验证：接口尚未返回结果",
-            "用户确认：是",
-            "证据引用：ev-001、ev-002",
+            "整理中文任务首页",
+            "任务-阻塞",
+            "项目-乙",
+            "#ct/blocked",
+            "联系接口负责人",
+            "等待外部接口开放",
+            "[[任务/项目-乙/任务-阻塞|任务-阻塞]]",
+            "[[任务/项目-乙/任务-阻塞#证据引用|任务-阻塞的证据引用]]",
         ):
             self.assertIn(expected, content)
-        self.assertIn("## 阻塞信息", content)
-        self.assertIn("等待外部接口开放", content.split("## 下一步行动", 1)[0])
-        self.assertIn("联系接口负责人", content.split("## 下一步行动", 1)[1].split("## 状态分组", 1)[0])
-        self.assertIn("[[任务/项目-乙/任务-阻塞|任务-阻塞]]", content)
-        blocked_block = content.split("#### [[任务/项目-乙/任务-阻塞|任务-阻塞]]", 1)[1].split("####", 1)[0]
-        self.assertLess(blocked_block.index("transitioned"), blocked_block.index("· created"))
+        self.assertIn("> [!focus] 📌 今日焦点", content)
+        self.assertIn("等待外部接口开放", content.split("## 项目指挥台", 1)[0])
+        self.assertIn("[[项目/项目-乙\\|项目-乙]]", content)
         self.assertNotIn("证据正文", content)
         self.assertNotIn("\r", content)
 
@@ -296,11 +288,6 @@ class RenderTaskHomeTests(unittest.TestCase):
         position_b = todo_section.index("task-b")
         self.assertLess(position_c, position_a)
         self.assertLess(position_a, position_b)
-        task_b_block = first.split("#### [[任务/项目甲/task-b|task-b]]", 1)[1].split("####", 1)[0]
-        self.assertLess(
-            task_b_block.index("2026-12-22T06:00:00+00:00"),
-            task_b_block.index("2026-12-22T05:00:00+00:00"),
-        )
 
     def test_rejects_unsafe_task_and_project_paths(self) -> None:
         cases = [
@@ -376,29 +363,30 @@ class RenderTaskHomeTests(unittest.TestCase):
             "项目甲", handoffs, generated_at=GENERATED_AT
         )
 
-        self.assertIn("[[项目/项目甲|项目甲]]", home)
-        self.assertTrue(project.startswith("<!-- continuum:project-page:v1 sha256="))
+        self.assertIn("[[项目/项目甲\\|项目甲]]", home)
+        self.assertTrue(project.startswith("---\n"))
+        self.assertIn("continuum_kind: project-page\n", project)
+        self.assertIn("continuum_sha256: ", project)
+        self.assertNotIn("<!-- continuum:", project)
         for expected in (
-            "# 项目快照：项目甲",
-            "- 任务总数：3",
-            "- 进行中任务数：1",
-            "- 阻塞任务数：1",
-            "- 有下一步行动的任务数：3",
-            "| 进行中（in_progress） | 1 |",
-            "| 已阻塞（blocked） | 1 |",
-            "## 进行中",
-            "## 已阻塞",
-            "## 下一步行动",
-            "[[任务/项目甲/任务-推进|任务-推进]]",
-            "[[任务/项目甲/任务-阻塞|任务-阻塞]]",
-            "[[任务/项目甲/任务-待办|任务-待办]]",
+            "# 项目：项目甲",
+            "task_count: 3",
+            "active_count: 2",
+            "blocked_count: 1",
+            "| 任务总数 | 3 |",
+            "| 活跃中 | 2 |",
+            "| 已阻塞 | 1 |",
+            "## 全部任务",
+            "[[任务/项目甲/任务-推进\\|任务-推进]]",
+            "[[任务/项目甲/任务-阻塞\\|任务-阻塞]]",
+            "[[任务/项目甲/任务-待办\\|任务-待办]]",
             "提交下一版实现",
             "等待接口权限",
             "联系负责人",
             "运行完整测试",
             "ev:raw|id#001",
             "#证据引用",
-            "[[00 首页|返回任务首页]]",
+            "[[00 首页|返回指挥中心]]",
         ):
             self.assertIn(expected, project)
 
@@ -433,7 +421,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
 
         self.assertTrue(report.changed)
-        self.assertEqual(report.written_files, 2)
+        self.assertEqual(report.written_files, 6)
         self.assertEqual(report.task_count, 0)
         self.assertEqual(report.detail_count, 0)
         self.assertEqual(report.project_count, 0)
@@ -448,14 +436,9 @@ class GenerateTaskHomeTests(unittest.TestCase):
             {status.value: 0 for status in TaskStatus},
         )
         home = replay_bytes(report.home_path).decode("utf-8")
-        self.assertEqual(
-            home,
-            render_task_home(
-                [],
-                generated_at=GENERATED_AT,
-                view_links=("[[覆盖报告|来源覆盖报告]]",),
-            ),
-        )
+        self.assertIn("# Continuum 指挥中心", home)
+        self.assertIn("[[视图/任务.base|任务动态表（Bases）]]", home)
+        self.assertIn("[[覆盖报告|来源覆盖报告]]", home)
         self.assertNotIn("\r", home)
 
     def test_database_handoffs_render_fields_events_decisions_without_evidence_body(self) -> None:
@@ -541,33 +524,28 @@ class GenerateTaskHomeTests(unittest.TestCase):
         self.assertEqual(report.decision_count, 2)
         home = (self.vault / HOME_FILENAME).read_text(encoding="utf-8")
         for expected in (
-            "task_id：任务一",
-            "project_id：项目甲",
-            "goal：接入外部接口",
-            "status：blocked（已阻塞）",
-            "owner：小陈",
-            "next_action：联系接口负责人",
-            "blocker：等待第三方接口",
-            "原因：等待第三方接口",
-            "验证：全部用例通过",
-            "用户确认：是",
-            "证据引用：ev-ref-1",
-            "证据引用：ev-ref-2",
+            "任务一",
+            "项目甲",
+            "接入外部接口",
+            "#ct/blocked",
+            "联系接口负责人",
+            "等待第三方接口",
             "[[任务/项目甲/任务一|任务一]]",
+            "[[视图/任务.base|任务动态表（Bases）]]",
         ):
             self.assertIn(expected, home)
-        self.assertEqual(
-            home,
-            render_task_home(
-                expected_handoffs,
-                generated_at=GENERATED_AT,
-                view_links=("[[覆盖报告|来源覆盖报告]]",),
-            ),
-        )
         detail_one = (self.vault / "任务" / "项目甲" / "任务一.md").read_text("utf-8")
-        self.assertIn("# 任务：任务一", detail_one)
-        self.assertIn("等待第三方接口", detail_one)
-        self.assertIn("[[00 首页|返回任务首页]]", detail_one)
+        for expected in (
+            "# 任务一",
+            "等待第三方接口",
+            'owner: "小陈"',
+            "ev-ref-1",
+            "[[00 首页|返回指挥中心]]",
+        ):
+            self.assertIn(expected, detail_one)
+        detail_two = (self.vault / "任务" / "项目甲" / "任务二.md").read_text("utf-8")
+        for expected in ("全部用例通过", "ev-ref-2", "用户确认：是"):
+            self.assertIn(expected, detail_two)
         self.assertTrue((self.vault / "任务" / "项目乙" / "任务三.md").is_file())
         self.assertNotIn("绝密证据正文不应出现在视图中", home)
         for detail in self.vault.rglob("*.md"):
@@ -644,7 +622,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
 
         self.assertTrue(first.changed)
-        self.assertEqual(first.written_files, 4)
+        self.assertEqual(first.written_files, 8)
         self.assertFalse(second.changed)
         self.assertEqual(second.written_files, 0)
         self.assertEqual(replay_bytes(second.home_path), first_home)
@@ -788,7 +766,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         real_replace = os.replace
 
         def replace_failing_home(source: object, destination: object) -> None:
-            if Path(destination) == self.vault / HOME_FILENAME:
+            if Path(destination).resolve(strict=False) == (self.vault / HOME_FILENAME).resolve():
                 raise OSError("模拟首页替换失败")
             real_replace(source, destination)
 
@@ -853,37 +831,36 @@ class GenerateTaskHomeTests(unittest.TestCase):
         self.assertEqual(report.project_count, 1)
         self.assertEqual(report.project_snapshot_count, 1)
         page = project_page.read_text(encoding="utf-8")
-        self.assertTrue(page.startswith("<!-- continuum:project-page:v1 sha256="))
+        self.assertTrue(page.startswith("---\n"))
+        self.assertIn("continuum_kind: project-page\n", page)
+        self.assertIn("continuum_sha256: ", page)
+        self.assertNotIn("<!-- continuum:", page)
         for expected in (
-            "# 项目快照：项目甲",
-            "- 任务总数：3",
-            "- 进行中任务数：1",
-            "- 阻塞任务数：1",
-            "- 有下一步行动的任务数：3",
-            "| 进行中（in_progress） | 1 |",
-            "| 已阻塞（blocked） | 1 |",
-            "[[任务/项目甲/任务-推进|任务-推进]]",
-            "[[任务/项目甲/任务-阻塞|任务-阻塞]]",
-            "[[任务/项目甲/任务-待办|任务-待办]]",
+            "# 项目：项目甲",
+            "task_count: 3",
+            "active_count: 2",
+            "blocked_count: 1",
+            "| 任务总数 | 3 |",
+            "| 活跃中 | 2 |",
+            "| 已阻塞 | 1 |",
+            "[[任务/项目甲/任务-推进\\|任务-推进]]",
+            "[[任务/项目甲/任务-阻塞\\|任务-阻塞]]",
+            "[[任务/项目甲/任务-待办\\|任务-待办]]",
             "编写项目页",
             "等待接口权限",
             "联系接口负责人",
             "运行完整测试",
             "ev-project-001",
             "#证据引用",
-            "[[00 首页|返回任务首页]]",
+            "[[00 首页|返回指挥中心]]",
         ):
             self.assertIn(expected, page)
-        in_progress_section = page.split("## 进行中", 1)[1].split("## 已阻塞", 1)[0]
-        blocked_section = page.split("## 已阻塞", 1)[1].split("## 下一步行动", 1)[0]
-        next_section = page.split("## 下一步行动", 1)[1].split("## 全部任务", 1)[0]
-        self.assertIn("任务-推进", in_progress_section)
-        self.assertNotIn("任务-阻塞", in_progress_section)
-        self.assertIn("等待接口权限", blocked_section)
-        self.assertIn("运行完整测试", next_section)
+        focus_section = page.split("> [!focus]", 1)[1].split("## 全部任务", 1)[0]
+        self.assertIn("任务-推进", focus_section)
+        self.assertIn("等待接口权限", focus_section)
         home = (self.vault / HOME_FILENAME).read_text(encoding="utf-8")
-        self.assertIn("[[项目/项目甲|项目甲]]", home)
-        self.assertIn("项目快照", home)
+        self.assertIn("[[项目/项目甲\\|项目甲]]", home)
+        self.assertIn("## 项目指挥台", home)
         detail = task_one.read_text(encoding="utf-8")
         self.assertIn("[[项目/项目甲|返回项目快照]]", detail)
 
@@ -900,7 +877,7 @@ class GenerateTaskHomeTests(unittest.TestCase):
         )
         self.assertEqual(default_report.task_count, 0)
         self.assertEqual(default_report.project_count, 0)
-        self.assertEqual(default_report.written_files, 2)
+        self.assertEqual(default_report.written_files, 6)
         self.assertEqual(default_report.scope["project_ids"], [])
         self.assertEqual(default_report.scope["matched_project_ids"], [])
         self.assertEqual(
@@ -1291,9 +1268,11 @@ class GenerateTaskHomeTests(unittest.TestCase):
         project = (generated / "项目" / "项目甲.md").read_text(encoding="utf-8")
         detail = (generated / "任务" / "项目甲" / "任务-甲.md").read_text(encoding="utf-8")
         for content in (home, project, detail):
-            self.assertIn("in_progress", content)
+            self.assertIn("#ct/active", content)
             self.assertIn("执行新计划", content)
             self.assertNotIn("旧计划", content)
+        self.assertIn("in_progress", home)
+        self.assertIn("in_progress", detail)
 
     def test_write_failure_can_be_retried_without_corrupting_views(self) -> None:
         self.create_task(
@@ -1406,12 +1385,15 @@ class GenerateTaskHomeTests(unittest.TestCase):
                 "覆盖报告.md",
                 "项目/项目甲.md",
                 "任务/项目甲/任务-甲.md",
+                "视图/活跃度.md",
             },
         )
+        base_files = {path.relative_to(generated).as_posix() for path in generated.rglob("*.base")}
+        self.assertEqual(base_files, {"视图/任务.base", "视图/项目.base", "视图/时间线.base"})
         self.assertFalse(any("记忆" in name or "审核队列" in name for name in relative_files))
         for path in generated.rglob("*.md"):
             text = path.read_text(encoding="utf-8")
-            if path.name != "覆盖报告.md":
+            if path.name not in {"覆盖报告.md", "活跃度.md", HOME_FILENAME}:
                 self.assertIn("ev:raw|id#001", text)
                 self.assertIn("证据引用", text)
             self.assertNotIn("绝密证据正文不得进入任何视图", text)
@@ -1465,7 +1447,7 @@ class TaskHomeCliTests(unittest.TestCase):
         self.assertEqual(report["task_count"], 1)
         self.assertEqual(report["project_count"], 1)
         self.assertTrue(report["changed"])
-        self.assertEqual(report["written_files"], 4)
+        self.assertEqual(report["written_files"], 8)
         self.assertEqual(
             report["scope"]["project_ids"],
             ["项目甲"],
@@ -1779,6 +1761,24 @@ class TaskHomeCliTests(unittest.TestCase):
             )
             self.assertIsNone(default_handwritten_dir())
             self.assertIsNone(default_repository_root())
+
+    def test_cli_css_snippet_generation_and_enable(self) -> None:
+        snippet = self.vault / ".obsidian" / "snippets" / "continuum-linear.css"
+        code, output, errors = self.run_cli(
+            "obsidian",
+            "css",
+            "--snippet-path",
+            str(snippet),
+            "--enable",
+            "--json",
+        )
+        self.assertEqual(code, 0, errors)
+        payload = json.loads(output)
+        self.assertTrue(payload["changed"])
+        self.assertTrue(payload["enabled"])
+        self.assertTrue(snippet.is_file())
+        appearance = json.loads((self.vault / ".obsidian" / "appearance.json").read_text(encoding="utf-8"))
+        self.assertIn("continuum-linear", appearance["enabledCssSnippets"])
 
 
 def replay_bytes(path: Path) -> bytes:

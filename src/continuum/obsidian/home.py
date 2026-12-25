@@ -22,6 +22,21 @@ from ..memory import MemoryStatus, MemoryStore, SemanticMemory
 from ..memory.store import MemoryStoreError
 from ..sessions.coverage import CoverageReport, CoverageStatus, default_coverage_report
 from ..tasks import Handoff, Task, TaskEvent, TaskStatus, TaskStore, TaskStoreError
+from .formatters import (
+    detect_generated_kind,
+    format_local_clock,
+    format_local_iso,
+    resolve_display_timezone,
+    wrap_v2_markdown,
+)
+from .views import (
+    VIEW_DIR_NAME,
+    detect_base_view_kind,
+    render_activity_page,
+    render_projects_base,
+    render_tasks_base,
+    render_timeline_base,
+)
 
 
 HOME_FILENAME = "00 首页.md"
@@ -49,6 +64,14 @@ _STATUS_LABELS = {
     TaskStatus.NEEDS_USER.value: "等待用户",
     TaskStatus.COMPLETED.value: "已完成",
     TaskStatus.CANCELLED.value: "已取消",
+}
+_DISPLAY_STATUS_MAP = {
+    TaskStatus.TODO.value: "planned",
+    TaskStatus.IN_PROGRESS.value: "active",
+    TaskStatus.BLOCKED.value: "active",
+    TaskStatus.NEEDS_USER.value: "active",
+    TaskStatus.COMPLETED.value: "completed",
+    TaskStatus.CANCELLED.value: "cancelled",
 }
 _MEMORY_STATUS_LABELS = {
     MemoryStatus.PENDING.value: "待审核",
@@ -237,11 +260,17 @@ def render_task_home(
     *,
     generated_at: str | datetime | None = None,
     view_links: Iterable[str] = (),
+    display_timezone: str | None = None,
 ) -> str:
     """把任务接续快照渲染为确定性的任务首页 Markdown。"""
 
     prepared = _prepare_handoffs(handoffs)
-    return _render_task_home_prepared(prepared, generated_at, view_links=view_links)
+    return _render_task_home_prepared(
+        prepared,
+        generated_at,
+        view_links=view_links,
+        display_timezone=display_timezone,
+    )
 
 
 def render_project_snapshot(
@@ -249,6 +278,7 @@ def render_project_snapshot(
     handoffs: Iterable[Handoff],
     *,
     generated_at: str | datetime | None = None,
+    display_timezone: str | None = None,
 ) -> str:
     """把单个项目的任务接续快照渲染为项目快照 Markdown。"""
 
@@ -259,7 +289,12 @@ def render_project_snapshot(
     foreign = [handoff.task.task_id for handoff in prepared if handoff.task.project_id != project_id]
     if foreign:
         raise TaskHomeError(f"项目快照 {project_id} 收到了其他项目的任务: {foreign[0]}")
-    return _render_project_snapshot_prepared(project_id, prepared, generated_at)
+    return _render_project_snapshot_prepared(
+        project_id,
+        prepared,
+        generated_at,
+        display_timezone=display_timezone,
+    )
 
 
 def render_coverage_report(report: CoverageReport | None = None) -> str:
@@ -269,15 +304,29 @@ def render_coverage_report(report: CoverageReport | None = None) -> str:
     counts = {status.value: 0 for status in CoverageStatus}
     for entry in report.entries:
         counts[entry.status.value] = counts.get(entry.status.value, 0) + 1
+    frontmatter = {
+        "cssclasses": ["continuum-linear", "table-100"],
+        "continuum_kind": "coverage-page",
+        "continuum_schema": 3,
+        "continuum_generated": True,
+        "source_count": len(report.entries),
+        "covered_count": counts.get("covered", 0),
+        "partial_count": counts.get("partial", 0),
+        "unavailable_count": counts.get("unavailable", 0),
+    }
+    notes: list[str] = []
     lines = [
         "# 来源覆盖报告",
         "",
-        "> 本页由 Continuum 根据当前覆盖矩阵自动生成，重新生成时会覆盖。",
+        "> [!metrics]",
+        "> | 指标 | 数值 | 说明 |",
+        "> | --- | ---: | --- |",
+        f"> | 来源总数 | {len(report.entries)} | 已盘点客户端与导出 |",
+        f"> | 已覆盖 | {counts.get('covered', 0)} | #ct/completed |",
+        f"> | 部分覆盖 | {counts.get('partial', 0)} | #ct/active |",
+        f"> | 暂不可用 | {counts.get('unavailable', 0)} | #ct/planned |",
         "",
-        f"- 来源总数：{len(report.entries)}",
-        f"- covered：{counts.get('covered', 0)}",
-        f"- partial：{counts.get('partial', 0)}",
-        f"- unavailable：{counts.get('unavailable', 0)}",
+        "## 覆盖矩阵",
         "",
         "| 来源 | 状态 | 账号类型 | 获取方式 | 时间粒度 | 角色与分支 | 增量方式 | 证据 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -286,12 +335,16 @@ def render_coverage_report(report: CoverageReport | None = None) -> str:
         evidence = _escape_inline(entry.evidence)
         if entry.source_url:
             evidence = f"[{evidence}]({entry.source_url})"
+        status_val = entry.status.value
+        badge = {"covered": "#ct/completed", "partial": "#ct/active", "unavailable": "#ct/planned"}.get(
+            status_val, _escape_inline(status_val)
+        )
         lines.append(
             "| "
             + " | ".join(
                 (
                     _escape_inline(entry.source),
-                    _escape_inline(entry.status.value),
+                    f"{badge} `{_escape_inline(status_val)}`",
                     _escape_inline(entry.account_type),
                     _escape_inline(entry.acquisition),
                     _escape_inline(entry.time_granularity),
@@ -303,78 +356,93 @@ def render_coverage_report(report: CoverageReport | None = None) -> str:
             + " |"
         )
         if entry.notes:
-            lines.append(f"- {_escape_inline(entry.source)}：{_escape_inline(entry.notes)}")
-    return _wrap_generated("coverage-page", "\n".join(lines).rstrip() + "\n")
+            notes.append(f"- **{_escape_inline(entry.source)}**：{_escape_inline(entry.notes)}")
+    if notes:
+        lines.extend(["", "> [!info]- 补充说明（折叠）", *[f"> {item}" for item in notes]])
+    lines.extend(["", "## 导航", "", f"- [[{HOME_FILENAME[:-3]}|返回任务首页]]", ""])
+    return wrap_v2_markdown("coverage-page", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def render_memory_card(memory: SemanticMemory, reviews: Iterable[Mapping[str, object]] = ()) -> str:
     """把一条语义记忆和审核历史渲染为可回查的记忆卡片。"""
 
     status = memory.status.value
+    frontmatter = {
+        "cssclasses": ["continuum-linear"],
+        "continuum_kind": "memory-card",
+        "continuum_schema": 2,
+        "continuum_generated": True,
+        "memory_id": memory.memory_id,
+        "status": status,
+        "revision": memory.revision,
+        "scope": memory.scope,
+        "sensitivity": memory.sensitivity,
+        "confidence": memory.confidence,
+        "subject": memory.subject,
+        "predicate": memory.predicate,
+        "kind": memory.kind,
+        "updated_at": memory.updated_at,
+        "evidence_ids": list(memory.evidence_ids),
+    }
     lines = [
         f"# 记忆：{_escape_inline(memory.memory_id)}",
         "",
-        "> 本页由 Continuum 根据本地语义记忆库自动生成，重新生成时会覆盖。",
+        f"> [!focus] 事实内容 · {_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}",
+        f"> {_escape_inline(memory.content)}",
         "",
-        f"- memory_id：{_escape_inline(memory.memory_id)}",
-        f"- status：{_escape_inline(status)}（{_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}）",
-        f"- revision：{memory.revision}",
-        f"- scope：{_escape_inline(memory.scope)}",
-        f"- sensitivity：{_escape_inline(memory.sensitivity)}",
-        f"- confidence：{memory.confidence}",
-        f"- subject：{_escape_inline(memory.subject)}",
-        f"- predicate：{_escape_inline(memory.predicate)}",
-        f"- value：{_escape_inline(memory.value)}",
-        f"- kind：{_escape_inline(memory.kind)}",
-        f"- valid_from：{_escape_inline(memory.valid_from) if memory.valid_from else '未指定'}",
-        f"- valid_to：{_escape_inline(memory.valid_to) if memory.valid_to else '未指定'}",
-        f"- created_at：{_escape_inline(memory.created_at)}",
-        f"- updated_at：{_escape_inline(memory.updated_at)}",
-        f"- Hindsight 引用：{_escape_inline(memory.hindsight_ref) if memory.hindsight_ref else '未同步'}",
-        "",
-        "## 事实内容",
-        "",
-        _escape_inline(memory.content),
-        "",
-        "## 证据引用",
+        f"- **scope**：`{_escape_inline(memory.scope)}` · **confidence**：{memory.confidence} · **revision**：{memory.revision}",
+        f"- **三元组**：{_escape_inline(memory.subject)} / {_escape_inline(memory.predicate)} / {_escape_inline(memory.value)}",
+        f"- **有效期**：{_escape_inline(memory.valid_from) if memory.valid_from else '未指定'} 至 {_escape_inline(memory.valid_to) if memory.valid_to else '未指定'}",
         "",
     ]
-    if memory.evidence_ids:
-        lines.extend(
-            f"- {_escape_inline(evidence_id)}（version {version}）"
-            for evidence_id, version in zip(memory.evidence_ids, memory.evidence_versions)
-        )
-    else:
-        lines.append("- 无")
     if memory.review_reason:
-        lines.extend(["", "## 最近审核理由", "", _escape_inline(memory.review_reason)])
+        lines.extend(["> [!tip] 最近审核理由", f"> {_escape_inline(memory.review_reason)}", ""])
     review_rows = list(reviews)
-    lines.extend(["", "## 审核历史", ""])
+    lines.append(f"> [!info]- 审核历史（{len(review_rows)}）")
     if not review_rows:
-        lines.append("- 无")
+        lines.append("> - 无")
     else:
         for review in review_rows:
             lines.append(
-                f"- {_escape_inline(str(review.get('created_at', '')))} · "
+                f"> - {_escape_inline(str(review.get('created_at', '')))} · "
                 f"{_escape_inline(str(review.get('action', '')))} · "
                 f"actor {_escape_inline(str(review.get('actor', '')))} · "
                 f"revision {review.get('result_revision', '')} · "
                 f"{_escape_inline(str(review.get('reason') or '无理由'))}"
             )
+    lines.extend(["", f"> [!quote]- 证据引用与技术元数据（{len(memory.evidence_ids)}）"])
+    if memory.evidence_ids:
+        lines.extend(
+            f"> - `{_escape_inline(evidence_id)}`（version {version}）"
+            for evidence_id, version in zip(memory.evidence_ids, memory.evidence_versions)
+        )
+    else:
+        lines.append("> - 无")
+    lines.append(
+        f"> - memory_id：`{_escape_inline(memory.memory_id)}` · sensitivity：`{_escape_inline(memory.sensitivity)}` · "
+        f"created_at：`{_escape_inline(memory.created_at)}` · updated_at：`{_escape_inline(memory.updated_at)}` · "
+        f"Hindsight：`{_escape_inline(memory.hindsight_ref) if memory.hindsight_ref else '未同步'}`"
+    )
     lines.extend(["", "## 导航", "", f"- [[{HOME_FILENAME[:-3]}|返回任务首页]]", ""])
-    return _wrap_generated("memory-card", "\n".join(lines).rstrip() + "\n")
+    return wrap_v2_markdown("memory-card", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def render_memory_review_queue(memories: Iterable[SemanticMemory]) -> str:
     """把待审核和有争议的语义记忆渲染为审核入口。"""
 
     prepared = sorted(memories, key=lambda memory: (memory.scope, memory.created_at, memory.memory_id))
+    frontmatter = {
+        "cssclasses": ["continuum-linear"],
+        "continuum_kind": "memory-review",
+        "continuum_schema": 2,
+        "continuum_generated": True,
+        "pending_count": len(prepared),
+    }
     lines = [
         "# 记忆审核队列",
         "",
-        "> 本页列出待审核和有争议的语义记忆。审核结果必须通过 `ctm memory review` 或受控审核接口写回记忆库。",
-        "",
-        f"- 待处理数量：{len(prepared)}",
+        f"> [!focus] 待处理记忆：{len(prepared)} 条",
+        "> 审核结果必须通过 `ctm memory review` 或受控审核接口写回记忆库。",
         "",
     ]
     if not prepared:
@@ -386,21 +454,18 @@ def render_memory_review_queue(memories: Iterable[SemanticMemory]) -> str:
                 [
                     f"## {_memory_link(memory)}",
                     "",
-                    f"- status：{_escape_inline(status)}（{_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}）",
-                    f"- memory_id：{_escape_inline(memory.memory_id)}",
-                    f"- revision：{memory.revision}",
-                    f"- scope：{_escape_inline(memory.scope)}",
-                    f"- content：{_escape_inline(memory.content)}",
-                    f"- evidence：{', '.join(_escape_inline(item) for item in memory.evidence_ids) or '无'}",
+                    f"- **状态**：{_escape_inline(status)}（{_escape_inline(_MEMORY_STATUS_LABELS.get(status, status))}） · **scope**：`{_escape_inline(memory.scope)}` · **revision**：{memory.revision}",
+                    f"- **事实**：{_escape_inline(memory.content)}",
+                    f"- **证据**：{', '.join(_escape_inline(item) for item in memory.evidence_ids) or '无'}",
                     "",
-                    "审核命令示例：",
-                    "",
-                    f"    ctm memory review {memory.memory_id} --action approve --expected-revision {memory.revision} --actor YOUR_NAME --reason \"审核理由\"",
+                    "```powershell",
+                    f'ctm memory review {memory.memory_id} --action approve --expected-revision {memory.revision} --actor YOUR_NAME --reason "审核理由"',
+                    "```",
                     "",
                 ]
             )
     lines.extend(["", "## 导航", "", f"- [[{HOME_FILENAME[:-3]}|返回任务首页]]", ""])
-    return _wrap_generated("memory-review", "\n".join(lines).rstrip() + "\n")
+    return wrap_v2_markdown("memory-review", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def generate_task_home(
@@ -414,6 +479,7 @@ def generate_task_home(
     vault_dir: Path | str | None = None,
     memory_database: Path | str | None = None,
     generated_at: str | datetime | None = None,
+    display_timezone: str | None = None,
     dry_run: bool = False,
 ) -> TaskHomeReport:
     """按显式项目 scope 生成首页、项目快照和任务详情页。
@@ -453,24 +519,49 @@ def generate_task_home(
         memories, memory_reviews = _load_visible_memory_views(memory_path, normalized_scope)
         memory_ready = True
 
+    tz, tz_label = resolve_display_timezone(display_timezone)
+
     planned: list[tuple[Path, bytes, str]] = []
     seen_targets: dict[str, Path] = {}
     for handoff in prepared:
         target = _task_target(generated, handoff.task)
         _register_target(generated, handwritten, target, seen_targets)
-        page = _render_task_page(handoff, timestamp)
+        page = _render_task_page(handoff, timestamp, tz=tz, tz_label=tz_label)
         planned.append((target, page.encode("utf-8"), "task-page"))
 
     for project_id, group in grouped.items():
         target = _project_target(generated, project_id)
         _register_target(generated, handwritten, target, seen_targets)
-        page = _render_project_snapshot_prepared(project_id, group, timestamp)
+        page = _render_project_snapshot_prepared(project_id, group, timestamp, display_timezone=display_timezone)
         planned.append((target, page.encode("utf-8"), "project-page"))
 
     coverage_target = generated / _COVERAGE_FILENAME
     _register_target(generated, handwritten, coverage_target, seen_targets)
     coverage_page = render_coverage_report(coverage)
     planned.append((coverage_target, coverage_page.encode("utf-8"), "coverage-page"))
+
+    # 自动初始化 Obsidian 原生 Bases 动态视图（任务 / 项目 / 时间线）
+    # Obsidian 打开 .base 时会自动剥离注释并保存列宽/排序等视图偏好，因此仅在缺失时生成，已存在时尊重当前配置。
+    for base_filename, base_content in (
+        ("任务.base", render_tasks_base()),
+        ("项目.base", render_projects_base()),
+        ("时间线.base", render_timeline_base()),
+    ):
+        base_target = generated / VIEW_DIR_NAME / base_filename
+        if not base_target.exists():
+            _register_target(generated, handwritten, base_target, seen_targets)
+            planned.append((base_target, base_content.encode("utf-8"), "base-view"))
+
+    # 活跃度页面：若尚未由 timeline report 填充，则提供初始框架
+    activity_target = generated / VIEW_DIR_NAME / "活跃度.md"
+    existing_activity = _read_existing_bytes(activity_target) if activity_target.exists() else None
+    if existing_activity is None:
+        _register_target(generated, handwritten, activity_target, seen_targets)
+        activity_page = render_activity_page(
+            generated_at=format_local_iso(timestamp, tz) or timestamp,
+            display_timezone=tz_label,
+        )
+        planned.append((activity_target, activity_page.encode("utf-8"), "activity-view"))
 
     review_memories = [
         memory
@@ -491,10 +582,24 @@ def generate_task_home(
 
     home_path = generated / HOME_FILENAME
     _register_target(generated, handwritten, home_path, seen_targets)
-    view_links = [f"[[{_COVERAGE_FILENAME[:-3]}|来源覆盖报告]]"]
+    view_links = [
+        f"[[{VIEW_DIR_NAME}/任务.base|任务动态表（Bases）]]",
+        f"[[{VIEW_DIR_NAME}/项目.base|项目总表（Bases）]]",
+        f"[[{VIEW_DIR_NAME}/时间线.base|时间线表（Bases）]]",
+        f"[[{VIEW_DIR_NAME}/活跃度|活跃度与热力图]]",
+        f"[[{_COVERAGE_FILENAME[:-3]}|来源覆盖报告]]",
+    ]
+    timeline_index = generated / "报告" / "时间线" / "00 索引.md"
+    if timeline_index.is_file():
+        view_links.insert(0, "[[报告/时间线/00 索引|时间线报告索引]]")
     if memory_ready:
         view_links.append(f"[[{_MEMORY_REVIEW_FILENAME[:-3]}|记忆审核队列]]")
-    home_text = _render_task_home_prepared(prepared, timestamp, view_links=view_links)
+    home_text = _render_task_home_prepared(
+        prepared,
+        timestamp,
+        view_links=view_links,
+        display_timezone=display_timezone,
+    )
     planned.append((home_path, home_text.encode("utf-8"), "task-home"))
 
     with nullcontext() if dry_run else _lock_generated_directory(generated):
@@ -667,104 +772,205 @@ def _validate_event(event: TaskEvent, task_id: str) -> None:
             raise TaskHomeError("evidence_ref 必须是非空单行字符串")
 
 
+def _display_status(status: str) -> str:
+    return _DISPLAY_STATUS_MAP.get(status, status or "planned")
+
+
+def _status_badge(status: str) -> str:
+    if status == TaskStatus.BLOCKED.value:
+        return "#ct/blocked"
+    if status == TaskStatus.NEEDS_USER.value:
+        return "#ct/needs_user"
+    return f"#ct/{_display_status(status)}"
+
+
 def _render_task_home_prepared(
     prepared: list[Handoff],
     generated_at: str | datetime | None,
     *,
     view_links: Iterable[str] = (),
+    display_timezone: str | None = None,
 ) -> str:
+    tz, tz_label = resolve_display_timezone(display_timezone)
     timestamp = _canonical_generated_at(generated_at, prepared)
+    local_generated = format_local_iso(timestamp, tz) or timestamp
     counts = _status_counts(prepared)
     event_count = sum(len(handoff.events) for handoff in prepared)
     decision_count = sum(len(handoff.decisions) for handoff in prepared)
     latest_update = _latest_updated_at(prepared)
+    local_latest = format_local_clock(latest_update, latest_update, tz) if latest_update else "无"
     grouped = _group_by_project(prepared)
+    blocked = [handoff for handoff in prepared if _is_blocked(handoff)]
+    active_count = (
+        counts.get(TaskStatus.IN_PROGRESS.value, 0)
+        + counts.get(TaskStatus.BLOCKED.value, 0)
+        + counts.get(TaskStatus.NEEDS_USER.value, 0)
+    )
+    completed_count = counts.get(TaskStatus.COMPLETED.value, 0)
+
+    frontmatter = {
+        "cssclasses": ["continuum-linear", "table-100"],
+        "continuum_kind": "task-home",
+        "continuum_schema": 3,
+        "continuum_generated": True,
+        "generated_at": timestamp,
+        "local_generated_at": local_generated,
+        "display_timezone": tz_label,
+        "task_count": len(prepared),
+        "project_count": len(grouped),
+        "active_count": active_count,
+        "blocked_count": len(blocked),
+        "completed_count": completed_count,
+    }
 
     lines = [
-        "# Continuum 任务首页",
+        "# Continuum 指挥中心",
         "",
-        "> 本页由 Continuum 根据任务状态自动生成，重新生成时会覆盖。",
+        "> [!metrics]",
+        "> | 指标 | 数值 | 说明 |",
+        "> | --- | ---: | --- |",
+        f"> | 🚀 活跃任务 | {active_count} | #ct/active |",
+        f"> | 🚧 已阻塞 | {len(blocked)} | #ct/blocked |",
+        f"> | ✅ 已完成 | {completed_count} | #ct/completed |",
+        f"> | 🗂️ 项目总数 | {len(grouped)} | 最近更新 {local_latest} |",
         "",
-        "## 总览",
-        "",
-        f"- 生成时间：{timestamp}",
-        f"- 最近更新时间：{_escape_inline(latest_update) if latest_update else '无'}",
-        f"- 任务总数：{len(prepared)}",
-        f"- 项目总数：{len(grouped)}",
-        f"- 近期事件数：{event_count}",
-        f"- 决策记录数：{decision_count}",
-        "",
-        "| 状态 | 数量 |",
-        "| --- | ---: |",
     ]
-    for status, count in counts.items():
-        lines.append(f"| {_escape_inline(_status_label(status))}（{_escape_inline(status)}） | {count} |")
 
-    lines.extend(["", "## 项目快照", ""])
+    # 今日焦点与快速工作台：有导航链接时使用社区标准多列并排卡片（> [!multi-column]）
+    focus_items = [
+        h
+        for h in prepared
+        if _status_value(h.task.status) in {
+            TaskStatus.BLOCKED.value,
+            TaskStatus.NEEDS_USER.value,
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.TODO.value,
+        }
+        and (_is_blocked(h) or _has_text(h.task.next_action))
+    ]
+    links = tuple(view_links)
+    if links:
+        lines.append("> [!multi-column]")
+        lines.append(">")
+        lines.append(f">> [!focus] 📌 今日焦点（{len(focus_items)}）")
+        if not focus_items:
+            lines.append(">> 当前没有阻塞或待推进的活跃任务。")
+        else:
+            for handoff in focus_items:
+                task = handoff.task
+                status_val = _status_value(task.status)
+                badge = _status_badge(status_val)
+                detail = (
+                    f"阻塞：{_escape_inline(task.blocker)}"
+                    if _is_blocked(handoff) and _has_text(task.blocker)
+                    else f"下一步：{_escape_inline(task.next_action or task.goal)}"
+                )
+                lines.append(
+                    f">> - {_task_link(task)} {badge} · `{_escape_inline(task.project_id)}` — {detail}"
+                )
+        lines.append(">")
+        lines.append(">> [!panel] ⚡ 快速工作台")
+        for link in links:
+            lines.append(f">> - {link}")
+        lines.append("")
+    else:
+        lines.append(f"> [!focus] 📌 今日焦点（{len(focus_items)}）")
+        if not focus_items:
+            lines.append("> 当前没有阻塞或待推进的活跃任务。")
+        else:
+            for handoff in focus_items:
+                task = handoff.task
+                status_val = _status_value(task.status)
+                badge = _status_badge(status_val)
+                detail = (
+                    f"阻塞：{_escape_inline(task.blocker)}"
+                    if _is_blocked(handoff) and _has_text(task.blocker)
+                    else f"下一步：{_escape_inline(task.next_action or task.goal)}"
+                )
+                lines.append(
+                    f"> - {_task_link(task)} {badge} · `{_escape_inline(task.project_id)}` — {detail}"
+                )
+        lines.append("")
+
+    lines.extend(["## 项目指挥台", ""])
     if not grouped:
         lines.append("- 无")
     else:
+        lines.extend(
+            [
+                "| 项目 | 状态 | 活跃 | 阻塞 | 完成 / 总计 | 最新下一步 |",
+                "| --- | --- | ---: | ---: | ---: | --- |",
+            ]
+        )
         for project_id, group in grouped.items():
             project_counts = _status_counts(group)
-            blocked_count = sum(1 for handoff in group if _is_blocked(handoff))
-            next_count = sum(1 for handoff in group if _has_text(handoff.task.next_action))
+            proj_blocked = sum(1 for h in group if _is_blocked(h))
+            proj_active = (
+                project_counts.get(TaskStatus.IN_PROGRESS.value, 0)
+                + project_counts.get(TaskStatus.BLOCKED.value, 0)
+                + project_counts.get(TaskStatus.NEEDS_USER.value, 0)
+            )
+            proj_done = project_counts.get(TaskStatus.COMPLETED.value, 0)
+            if proj_blocked > 0:
+                proj_badge = "#ct/blocked"
+            elif proj_active > 0:
+                proj_badge = "#ct/active"
+            elif proj_done == len(group) and group:
+                proj_badge = "#ct/completed"
+            else:
+                proj_badge = "#ct/planned"
+            latest_next = next((h.task.next_action for h in group if _has_text(h.task.next_action)), "—") or "—"
             lines.append(
-                f"- {_project_link(project_id)}：任务 {len(group)}，"
-                f"进行中 {project_counts.get(TaskStatus.IN_PROGRESS.value, 0)}，"
-                f"已阻塞 {blocked_count}，下一步 {next_count}"
+                f"| {_table_link(_project_link(project_id))} | {proj_badge} | {proj_active} | {proj_blocked} | "
+                f"{proj_done} / {len(group)} | {_escape_inline(latest_next[:80])} |"
             )
 
-    lines.extend(["", "## 阻塞信息", ""])
-    blocked = [handoff for handoff in prepared if _is_blocked(handoff)]
-    if not blocked:
-        lines.append("- 无")
-    else:
-        for handoff in blocked:
-            task = handoff.task
-            blocker = _escape_inline(task.blocker) if _has_text(task.blocker) else "未提供阻塞原因"
-            lines.append(
-                f"- {_task_link(task)}：{blocker}"
-                f"（project_id：{_escape_inline(task.project_id)}，最近更新：{_escape_inline(task.updated_at)}）"
-            )
-
-    lines.extend(["", "## 下一步行动", ""])
-    actionable = [handoff for handoff in prepared if _has_text(handoff.task.next_action)]
-    if not actionable:
-        lines.append("- 无")
-    else:
-        for handoff in actionable:
-            task = handoff.task
-            lines.append(
-                f"- {_task_link(task)}：{_escape_inline(task.next_action or '')}"
-                f"（project_id：{_escape_inline(task.project_id)}，status：{_escape_inline(_status_value(task.status))}，"
-                f"最近更新：{_escape_inline(task.updated_at)}）"
-            )
-
-    lines.extend(["", "## 状态分组", ""])
+    # 阻塞信息与下一步行动（保持清晰、支持折叠展开全部状态分组）
+    lines.extend(["", "> [!info]- 全部状态分组与任务明细（点击展开）"])
     for status, count in counts.items():
-        lines.extend([f"### {_escape_inline(_status_label(status))}（{_escape_inline(status)}，{count}）", ""])
         group = [handoff for handoff in prepared if _status_value(handoff.task.status) == status]
+        lines.append(f"> ### {_escape_inline(_status_label(status))}（{_escape_inline(status)}，{count}）")
         if not group:
-            lines.extend(["- 无", ""])
+            lines.append("> - 无")
             continue
         for handoff in group:
-            _append_task_block(lines, handoff)
+            task = handoff.task
+            local_upd = format_local_clock(task.updated_at, task.updated_at, tz)
+            lines.append(
+                f"> - {_task_link(task)} {_status_badge(status)} · `{_escape_inline(task.project_id)}` · "
+                f"{_escape_inline(task.goal)}（更新：{local_upd}，{_task_evidence_link(task)}）"
+            )
+            if _has_text(task.next_action):
+                lines.append(f">   - 下一步：{_escape_inline(task.next_action or '')}")
+            if _has_text(task.blocker):
+                lines.append(f">   - 阻塞：{_escape_inline(task.blocker or '')}")
 
-    links = tuple(view_links)
-    if links:
-        lines.extend(["## 数据视图", "", *[f"- {link}" for link in links], ""])
+    lines.extend(
+        [
+            "",
+            "> [!info]- 技术元数据（折叠）",
+            f"> - 生成时间：`{local_generated}`（UTC：`{timestamp}`，时区：`{tz_label}`）",
+            f"> - 任务总数：{len(prepared)} · 项目总数：{len(grouped)} · 近期事件：{event_count} · 决策记录：{decision_count}",
+            "",
+        ]
+    )
 
-    return _wrap_generated("task-home", "\n".join(lines).rstrip() + "\n")
+    return wrap_v2_markdown("task-home", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def _render_project_snapshot_prepared(
     project_id: str,
     prepared: list[Handoff],
     generated_at: str | datetime | None,
+    *,
+    display_timezone: str | None = None,
 ) -> str:
+    tz, tz_label = resolve_display_timezone(display_timezone)
     timestamp = _canonical_generated_at(generated_at, prepared)
+    local_generated = format_local_iso(timestamp, tz) or timestamp
     counts = _status_counts(prepared)
     latest_update = _latest_updated_at(prepared)
+    local_latest = format_local_clock(latest_update, latest_update, tz) if latest_update else "无"
     in_progress = [
         handoff
         for handoff in prepared
@@ -772,80 +978,85 @@ def _render_project_snapshot_prepared(
     ]
     blocked = [handoff for handoff in prepared if _is_blocked(handoff)]
     actionable = [handoff for handoff in prepared if _has_text(handoff.task.next_action)]
+    active_count = (
+        counts.get(TaskStatus.IN_PROGRESS.value, 0)
+        + counts.get(TaskStatus.BLOCKED.value, 0)
+        + counts.get(TaskStatus.NEEDS_USER.value, 0)
+    )
+    completed_count = counts.get(TaskStatus.COMPLETED.value, 0)
+    if blocked:
+        proj_status = "active"
+    elif active_count > 0:
+        proj_status = "active"
+    elif completed_count == len(prepared) and prepared:
+        proj_status = "completed"
+    else:
+        proj_status = "planned"
+
+    frontmatter = {
+        "cssclasses": ["continuum-linear", "table-100"],
+        "continuum_kind": "project-page",
+        "continuum_schema": 3,
+        "continuum_generated": True,
+        "project_id": project_id,
+        "status_display": proj_status,
+        "task_count": len(prepared),
+        "active_count": active_count,
+        "blocked_count": len(blocked),
+        "completed_count": completed_count,
+        "generated_at": timestamp,
+        "local_updated_at": local_latest,
+        "display_timezone": tz_label,
+    }
 
     lines = [
-        f"# 项目快照：{_escape_inline(project_id)}",
+        f"# 项目：{_escape_inline(project_id)}",
         "",
-        "> 本页由 Continuum 根据任务状态自动生成，重新生成时会覆盖。",
+        "> [!metrics]",
+        "> | 指标 | 数值 | 说明 |",
+        "> | --- | ---: | --- |",
+        f"> | 任务总数 | {len(prepared)} | 最近更新 {local_latest} |",
+        f"> | 活跃中 | {active_count} | #ct/active |",
+        f"> | 已阻塞 | {len(blocked)} | #ct/blocked |",
+        f"> | 已完成 | {completed_count} | #ct/completed |",
         "",
-        f"- 生成时间：{timestamp}",
-        f"- project_id：{_escape_inline(project_id)}",
-        f"- 任务总数：{len(prepared)}",
-        f"- 最近更新时间：{_escape_inline(latest_update) if latest_update else '无'}",
-        f"- 进行中任务数：{len(in_progress)}",
-        f"- 阻塞任务数：{len(blocked)}",
-        f"- 有下一步行动的任务数：{len(actionable)}",
-        "",
-        "## 状态统计",
-        "",
-        "| 状态 | 数量 |",
-        "| --- | ---: |",
     ]
-    for status, count in counts.items():
-        lines.append(f"| {_escape_inline(_status_label(status))}（{_escape_inline(status)}） | {count} |")
 
-    lines.extend(["", "## 进行中", ""])
-    if not in_progress:
-        lines.append("- 无")
+    focus_list = [h for h in prepared if h in blocked or h in in_progress]
+    lines.append(f"> [!focus] 当前推进与阻塞（{len(focus_list)}）")
+    if not focus_list:
+        lines.append("> 当前无阻塞或进行中任务。")
     else:
-        for handoff in in_progress:
+        for handoff in focus_list:
             task = handoff.task
-            lines.append(
-                f"- {_task_link(task)}：{_escape_inline(task.goal)}"
-                f"（owner：{_escape_inline(task.owner) if _has_text(task.owner) else '未指定'}，"
-                f"next_action：{_escape_inline(task.next_action) if _has_text(task.next_action) else '未指定'}，"
-                f"最近更新：{_escape_inline(task.updated_at)}）"
+            status_val = _status_value(task.status)
+            note = (
+                f"阻塞：{_escape_inline(task.blocker)}"
+                if _is_blocked(handoff) and _has_text(task.blocker)
+                else f"下一步：{_escape_inline(task.next_action or '未指定')}"
             )
-
-    lines.extend(["", "## 已阻塞", ""])
-    if not blocked:
-        lines.append("- 无")
-    else:
-        for handoff in blocked:
-            task = handoff.task
-            blocker = _escape_inline(task.blocker) if _has_text(task.blocker) else "未提供阻塞原因"
-            lines.append(
-                f"- {_task_link(task)}：{blocker}"
-                f"（status：{_escape_inline(_status_value(task.status))}，"
-                f"最近更新：{_escape_inline(task.updated_at)}）"
-            )
-
-    lines.extend(["", "## 下一步行动", ""])
-    if not actionable:
-        lines.append("- 无")
-    else:
-        for handoff in actionable:
-            task = handoff.task
-            lines.append(
-                f"- {_task_link(task)}：{_escape_inline(task.next_action or '')}"
-                f"（status：{_escape_inline(_status_value(task.status))}，"
-                f"owner：{_escape_inline(task.owner) if _has_text(task.owner) else '未指定'}）"
-            )
+            lines.append(f"> - {_task_link(task)} {_status_badge(status_val)} — {_escape_inline(task.goal)}（{note}）")
 
     lines.extend(["", "## 全部任务", ""])
     if not prepared:
         lines.append("- 无")
     else:
+        lines.extend(
+            [
+                "| 任务 | 状态 | 目标 | 下一步 | 最近更新 |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
         for handoff in prepared:
             task = handoff.task
+            status_val = _status_value(task.status)
+            local_upd = format_local_clock(task.updated_at, task.updated_at, tz)
             lines.append(
-                f"- {_task_link(task)}：{_escape_inline(task.goal)}"
-                f"（status：{_escape_inline(_status_value(task.status))}，"
-                f"owner：{_escape_inline(task.owner) if _has_text(task.owner) else '未指定'}，"
-                f"最近更新：{_escape_inline(task.updated_at)}）"
+                f"| {_table_link(_task_link(task))} | {_status_badge(status_val)} | {_escape_inline(task.goal)} | "
+                f"{_escape_inline(task.next_action or '—')} | {local_upd} |"
             )
 
-    lines.extend(["", "## 证据引用", ""])
+    lines.extend(["", "> [!quote]- 证据引用（仅不透明 ID，不复制证据正文）"])
     has_evidence = False
     for handoff in prepared:
         entries = _evidence_entries(handoff)
@@ -853,24 +1064,27 @@ def _render_project_snapshot_prepared(
             continue
         has_evidence = True
         task = handoff.task
-        lines.append(f"- {_task_evidence_link(task)}：")
+        lines.append(f"> - {_task_evidence_link(task)}：")
         for reference, event in entries:
             lines.append(
-                f"  - {reference}（revision {event.revision}，"
-                f"事件 {_escape_inline(event.event_type)}）"
+                f">   - `{reference}`（revision {event.revision}，事件 {_escape_inline(event.event_type)}）"
             )
     if not has_evidence:
-        lines.append("- 无")
-    else:
-        lines.extend(
-            [
-                "",
-                "> 以上仅为原始证据库中的不透明 ID；请按 ID 回查，页面不复制证据正文。",
-            ]
-        )
+        lines.append("> - 无")
 
-    lines.extend(["", "## 导航", "", "- [[00 首页|返回任务首页]]", ""])
-    return _wrap_generated("project-page", "\n".join(lines))
+    lines.extend(
+        [
+            "",
+            "> [!info]- 技术元数据（折叠）",
+            f"> - project_id：`{_escape_inline(project_id)}` · 有下一步：{len(actionable)} · generated_at：`{local_generated}`",
+            "",
+            "## 导航",
+            "",
+            f"- [[{HOME_FILENAME[:-3]}|返回指挥中心]] · [[{VIEW_DIR_NAME}/项目.base|项目动态表]]",
+            "",
+        ]
+    )
+    return wrap_v2_markdown("project-page", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def _append_task_block(lines: list[str], handoff: Handoff) -> None:
@@ -907,64 +1121,110 @@ def _append_task_block(lines: list[str], handoff: Handoff) -> None:
     lines.append("")
 
 
-def _render_task_page(handoff: Handoff, generated_at: str) -> str:
+def _render_task_page(
+    handoff: Handoff,
+    generated_at: str,
+    *,
+    tz: Any = None,
+    tz_label: str = "UTC",
+) -> str:
+    if tz is None:
+        tz, tz_label = resolve_display_timezone(None)
     task = handoff.task
     events = _sorted_events(handoff.events)
     decisions = _sorted_events(handoff.decisions)
     entries = _evidence_entries(handoff)
+    status_val = _status_value(task.status)
+    status_disp = _display_status(status_val)
+    local_updated = format_local_clock(task.updated_at, task.updated_at, tz)
+    local_generated = format_local_iso(generated_at, tz) or generated_at
+    badge = _status_badge(status_val)
+    evidence_id_list = [ref for ref, _ in entries]
+
+    frontmatter = {
+        "cssclasses": ["continuum-linear"],
+        "continuum_kind": "task-page",
+        "continuum_schema": 2,
+        "continuum_generated": True,
+        "task_id": task.task_id,
+        "project_id": task.project_id,
+        "goal": task.goal,
+        "status_raw": status_val,
+        "status_display": status_disp,
+        "display_name": task.display_name or "",
+        "revision": task.revision,
+        "owner": task.owner or "",
+        "next_action": task.next_action or "",
+        "blocker": task.blocker or "",
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "local_updated_at": local_updated,
+        "display_timezone": tz_label,
+        "evidence_ids": evidence_id_list,
+    }
+
+    callout_type = "blocked" if _is_blocked(handoff) else status_disp
     lines = [
-        f"# 任务：{_escape_inline(task.task_id)}",
+        f"# {_escape_inline(task.task_id)}",
         "",
-        "> 本页由 Continuum 根据任务状态自动生成，重新生成时会覆盖。",
-        "",
-        f"- 生成时间：{generated_at}",
-        f"- goal：{_escape_inline(task.goal)}",
-        f"- task_id：{_escape_inline(task.task_id)}",
-        f"- project_id：{_escape_inline(task.project_id)}",
-        f"- status：{_escape_inline(_status_value(task.status))}（{_escape_inline(_status_label(_status_value(task.status)))}）",
-        f"- revision：{task.revision}",
-        f"- updated_at：{_escape_inline(task.updated_at)}",
-        f"- owner：{_escape_inline(task.owner) if _has_text(task.owner) else '未指定'}",
-        f"- next_action：{_escape_inline(task.next_action) if _has_text(task.next_action) else '未指定'}",
-        f"- blocker：{_escape_inline(task.blocker) if _has_text(task.blocker) else '未指定'}",
-        "",
-        "## 近期事件",
-        "",
+        f"> [!{callout_type}] {badge} · {_escape_inline(_status_label(status_val))}（{status_val}）",
+        f"> **目标**：{_escape_inline(task.goal)}",
+        f"> **下一步**：{_escape_inline(task.next_action) if _has_text(task.next_action) else '未指定'}",
     ]
-    if events:
-        lines.extend(f"- {_format_event(event)}" for event in events)
-        if handoff.has_more_events:
-            lines.extend(["", "> 仅展示已载入的最近事件，更多记录请在任务库中查看。"])
-    else:
-        lines.append("- 无")
-    lines.extend(["", "## 决策记录", ""])
+    if _has_text(task.blocker):
+        lines.append(f"> **当前阻塞**：{_escape_inline(task.blocker or '')}")
+    lines.extend(
+        [
+            "",
+            f"- **项目**：{_project_link(task.project_id)} · **负责人**：{_escape_inline(task.owner) if _has_text(task.owner) else '未指定'} · **最近更新**：{local_updated}",
+        ]
+    )
+    if task.display_name:
+        lines.append(f"- **标准编号**：`{_escape_inline(task.display_name)}`（revision {task.revision}）")
+
+    lines.extend(["", f"## 决策记录（{len(decisions)}）", ""])
     if decisions:
-        lines.extend(f"- {_format_event(event)}" for event in decisions)
+        for event in decisions:
+            event_time = format_local_clock(event.recorded_at, event.recorded_at, tz)
+            reason = _escape_inline(event.reason) if _has_text(event.reason) else _escape_inline(event.event_type)
+            ver = f" · 验证：{_escape_inline(event.verification)}" if _has_text(event.verification) else ""
+            lines.append(f"- **{event_time}** · `{_escape_inline(event.actor)}`（v{event.revision}）：{reason}{ver}")
     else:
         lines.append("- 无")
+
+    lines.extend(["", f"> [!info]- 近期事件日志（{len(events)}，折叠）"])
+    if events:
+        lines.extend(f"> - {_format_event(event)}" for event in events)
+        if handoff.has_more_events:
+            lines.append("> - 仅展示已载入的最近事件，更多记录请在任务库中查看。")
+    else:
+        lines.append("> - 无")
+
     lines.extend(["", "## 证据引用", ""])
+    lines.append(f"> [!quote]- 原始证据 ID（{len(entries)}，不复制证据正文）")
     if entries:
-        lines.append("> 仅列不透明证据 ID，不包含证据正文；请在原始证据库中按 ID 回查。")
-        lines.append("")
         for reference, event in entries:
             lines.append(
-                f"- {reference}（revision {event.revision}，"
+                f"> - `{reference}`（revision {event.revision}，"
                 f"事件 {_escape_inline(event.event_type)}，"
                 f"记录时间 {_escape_inline(event.recorded_at)}）"
             )
     else:
-        lines.append("- 无")
+        lines.append("> - 无")
+
     lines.extend(
         [
             "",
+            "> [!info]- 技术元数据（折叠）",
+            f"> - task_id：`{_escape_inline(task.task_id)}` · project_id：`{_escape_inline(task.project_id)}` · revision：{task.revision} · generated_at：`{local_generated}`",
+            "",
             "## 导航",
             "",
-            "- [[00 首页|返回任务首页]]",
-            f"- {_project_backlink(task.project_id)}",
+            f"- [[{HOME_FILENAME[:-3]}|返回指挥中心]] · {_project_backlink(task.project_id)} · [[{VIEW_DIR_NAME}/任务.base|任务动态表]]",
             "",
         ]
     )
-    return _wrap_generated("task-page", "\n".join(lines))
+    return wrap_v2_markdown("task-page", frontmatter, "\n".join(lines).rstrip() + "\n")
 
 
 def _format_event(event: TaskEvent) -> str:
@@ -1500,11 +1760,10 @@ def _find_stale_generated_files(generated: Path, planned_keys: set[str]) -> list
 
 
 def _generated_kind(content: bytes) -> str | None:
-    first_line, separator, body = content.partition(b"\n")
-    match = _MARKER_PATTERN.fullmatch(first_line) if separator else None
-    if match is not None and hashlib.sha256(body).hexdigest().encode("ascii") == match.group(2):
-        return match.group(1).decode("ascii")
-    return None
+    detected = detect_generated_kind(content)
+    if detected is not None:
+        return detected
+    return detect_base_view_kind(content)
 
 
 def _target_key(path: Path) -> str:
@@ -1570,6 +1829,12 @@ def _task_evidence_link(task: Task) -> str:
     task_component = _safe_path_component(task.task_id, "task_id")
     target = f"{_TASK_DIR_NAME}/{project_component}/{task_component}#证据引用"
     return f"[[{target}|{_link_alias(task.task_id, task_component)}的证据引用]]"
+
+
+def _table_link(wikilink: str) -> str:
+    """在 Markdown 表格单元格内转义 wikilink 的管道符，避免破坏列对齐。"""
+
+    return wikilink.replace("|", "\\|")
 
 
 def _link_alias(value: str, encoded: str) -> str:

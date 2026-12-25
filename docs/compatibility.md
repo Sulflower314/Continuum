@@ -42,7 +42,7 @@ ctm sessions coverage --json
 | CASS | `v0.11.0` | 上游 Windows x64 发布包和 PowerShell 安装入口 | 上游资料已核对，本地待接入验证 |
 | Hindsight | `v1.3.3` | 上游 Windows x86_64、Docker、pip、数据库和模型配置 | 上游资料已核对，本地待接入验证 |
 | Obsidian | 未锁定版本 | 只记录生成视图边界 | 待验证 |
-| AgentCast | 当前本机环境 | 作为 Agent 调度层使用 | 不属于项目运行时依赖 |
+| AgentCast（可选） | 外部 Agent 调度器 | 可选配合使用 | 不属于项目运行时依赖 |
 
 ## 来源与验证边界
 

@@ -1,10 +1,16 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from continuum.evidence import EvidenceStore, import_jsonl
-from continuum.sessions import iter_claude_code_project, iter_codex_rollout
+from continuum.sessions import (
+    import_session_files,
+    iter_claude_code_project,
+    iter_codex_rollout,
+    iter_codex_sqlite_history,
+)
 
 
 def write_lines(path: Path, lines: list[object]) -> None:
@@ -269,6 +275,121 @@ class ClaudeCodeProjectTests(unittest.TestCase):
                     ("msg-assistant-1",),
                 ).fetchone()
                 self.assertEqual(row[0], "msg-user-1")
+
+    def test_codex_deduplicates_complementary_records_within_two_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "rollout-dedup.jsonl"
+            write_lines(path, [
+                {"type": "session_meta", "payload": {"id": "s-dedup", "cwd": "/synthetic/dedup"}},
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-02T14:27:57.924Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "重复测试提问"}]},
+                },
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-12-02T14:27:57.925Z",
+                    "payload": {"type": "user_message", "message": "重复测试提问"},
+                },
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-02T14:28:05.000Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "重复测试提问"}]},
+                },
+            ])
+            records = list(iter_codex_rollout(path, account="demo"))
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0]["event_time"], "2026-12-02T14:27:57.924Z")
+            self.assertEqual(records[1]["event_time"], "2026-12-02T14:28:05.000Z")
+
+    def test_codex_sqlite_history_imports_missing_threads_without_duplicating_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            sessions_dir = root / "sessions"
+            sessions_dir.mkdir()
+            jsonl_path = sessions_dir / "rollout-overlap.jsonl"
+            write_lines(jsonl_path, [
+                {"type": "session_meta", "payload": {"id": "thread-overlap", "cwd": "/work/overlap"}},
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "JSONL 已有消息"}]},
+                },
+            ])
+
+            state_db = root / "state_5.sqlite"
+            scon = sqlite3.connect(state_db)
+            scon.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT)")
+            scon.execute("INSERT INTO threads (id, cwd) VALUES (?, ?)", ("thread-old", "D:/Projects/Old"))
+            scon.execute("INSERT INTO threads (id, cwd) VALUES (?, ?)", ("thread-overlap", "/work/overlap"))
+            scon.commit()
+            scon.close()
+
+            history_db = root / "thread_history_1.sqlite"
+            hcon = sqlite3.connect(history_db)
+            hcon.execute(
+                """
+                CREATE TABLE thread_items (
+                    thread_id TEXT, turn_id TEXT, item_id TEXT,
+                    rollout_ordinal INTEGER, created_at_ms INTEGER,
+                    item_json TEXT, item_type TEXT
+                )
+                """
+            )
+            hcon.executemany(
+                "INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "thread-old", "t1", "item-1", 1, 1783000000000,
+                        json.dumps({"type": "userMessage", "id": "item-1", "content": [{"type": "text", "text": "七月历史提问"}]}),
+                        "userMessage",
+                    ),
+                    (
+                        "thread-old", "t1", "item-2", 2, 1783000005000,
+                        json.dumps({"type": "reasoning", "summary": "内部思考应跳过"}),
+                        "reasoning",
+                    ),
+                    (
+                        "thread-old", "t1", "item-3", 3, 1783000010000,
+                        json.dumps({"type": "agentMessage", "id": "item-3", "text": "七月历史回复"}),
+                        "agentMessage",
+                    ),
+                    (
+                        "thread-overlap", "t1", "item-1", 1, 1796119200000,
+                        json.dumps({"type": "userMessage", "id": "item-1", "content": [{"type": "text", "text": "JSONL 已有消息"}]}),
+                        "userMessage",
+                    ),
+                ],
+            )
+            hcon.commit()
+            hcon.close()
+
+            direct = list(iter_codex_sqlite_history(history_db, account="local"))
+            self.assertEqual(len(direct), 3)
+            self.assertEqual(direct[0]["workspace"], "D:/Projects/Old")
+            self.assertEqual(direct[0]["role"], "user")
+            self.assertEqual(direct[1]["role"], "assistant")
+
+            archive_dir = root / "archive"
+            index_db = root / "evidence.db"
+            report = import_session_files(
+                "codex",
+                archive_dir,
+                index_db,
+                roots=[sessions_dir, history_db],
+                account="local",
+            )
+            self.assertEqual(report.messages_imported, 3)  # 1 from jsonl + 2 from thread-old; thread-overlap skipped!
+            self.assertEqual(report.duplicates, 0)
+
+            repeat = import_session_files(
+                "codex",
+                archive_dir,
+                index_db,
+                roots=[sessions_dir, history_db],
+                account="local",
+            )
+            self.assertEqual(repeat.messages_imported, 0)
 
 
 if __name__ == "__main__":

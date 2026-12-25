@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -14,7 +15,7 @@ from continuum.evidence.store import EvidenceStore, _file_prefix_hasher
 
 from .claude_code import normalize_claude_record, iter_claude_code_project
 from .chatgpt_export import SOURCE as CHATGPT_SOURCE, is_conversations_file, read_chatgpt_records
-from .codex import normalize_codex_record, iter_codex_rollout
+from .codex import is_codex_history_sqlite, iter_codex_rollout, iter_codex_sqlite_history, normalize_codex_record
 from .common import parse_json_line
 from .local_history import LOCAL_HISTORY_DIRS, history_glob, read_history_records
 
@@ -31,7 +32,8 @@ def default_session_roots(source: str) -> tuple[Path, ...]:
     """返回来源的默认会话根目录。"""
     if source == "codex":
         codex_home = Path(os.environ.get("CODEX_HOME") or _home_directory() / ".codex").expanduser()
-        return (codex_home / "sessions", codex_home / "archived_sessions")
+        sqlite_files = sorted(codex_home.glob("thread_history_*.sqlite")) if codex_home.is_dir() else []
+        return (codex_home / "sessions", codex_home / "archived_sessions", *sqlite_files)
     if source == CLAUDE_SOURCE:
         config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or _home_directory() / ".claude").expanduser()
         return (config_dir / "projects",)
@@ -60,25 +62,36 @@ def discover_session_files(source: str, roots: Iterable[Path | str] | None = Non
     pattern = history_glob(source)
     for root in search_roots:
         if root.is_file():
-            accepted = root.suffix.lower() == ".jsonl" or (
-                source == "deepseek-harness" and root.name.casefold().endswith(".jsonl.zstd")
+            accepted = (
+                root.suffix.lower() == ".jsonl"
+                or (source == "deepseek-harness" and root.name.casefold().endswith(".jsonl.zstd"))
+                or (source == "codex" and is_codex_history_sqlite(root))
             )
-            candidates = (root,) if accepted else ()
+            candidates: Iterable[Path] = (root,) if accepted else ()
         elif root.is_dir():
-            candidates = root.rglob(pattern)
+            candidates = list(root.rglob(pattern))
+            if source == "codex":
+                candidates.extend(p for p in root.glob("thread_history_*.sqlite") if p.is_file())
         else:
             candidates = ()
         for path in candidates:
             if path.is_file():
                 resolved = path.resolve()
                 files[str(resolved).casefold()] = resolved
-    return [files[key] for key in sorted(files)]
+    ordered = [files[key] for key in sorted(files)]
+    if source == "codex":
+        # JSONL rollout 优先于 thread_history SQLite，确保 SQLite 只补齐缺失或未被 JSONL 覆盖的会话
+        ordered.sort(key=lambda p: (1 if is_codex_history_sqlite(p) else 0, str(p).casefold()))
+    return ordered
 
 
 def iter_session_records(path: Path | str, source: str, *, account: str = "local") -> Iterator[dict[str, object]]:
     """按来源解析一个会话文件。"""
     if source == "codex":
-        yield from iter_codex_rollout(path, account=account)
+        if is_codex_history_sqlite(path):
+            yield from iter_codex_sqlite_history(path, account=account)
+        else:
+            yield from iter_codex_rollout(path, account=account)
         return
     if source == CLAUDE_SOURCE:
         yield from iter_claude_code_project(path, account=account)
@@ -240,6 +253,24 @@ def _prepare_explicit_roots(roots: Iterable[Path | str], dry_run: bool) -> tuple
     return valid_roots, failures
 
 
+def _existing_codex_jsonl_sessions(index_db: Path | str) -> set[str]:
+    """查询证据库中已由 .jsonl rollout 导入的 Codex session_id，避免 SQLite 历史库重复写入。"""
+    db_path = Path(index_db).expanduser()
+    if not db_path.is_file():
+        return set()
+    try:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT session_id FROM messages WHERE source = 'codex' AND lower(source_path) LIKE '%.jsonl'"
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return set()
+
+
 def _import_session_file(
     path: Path,
     source: str,
@@ -250,6 +281,18 @@ def _import_session_file(
     dry_run: bool,
 ) -> ImportReport:
     try:
+        if source == "codex" and is_codex_history_sqlite(path):
+            skip_ids = _existing_codex_jsonl_sessions(index_db)
+            sqlite_records = list(iter_codex_sqlite_history(path, account=account, skip_session_ids=skip_ids))
+            report = import_records(
+                sqlite_records,
+                archive_dir,
+                index_db,
+                source_path=path,
+                source=source,
+                dry_run=dry_run,
+            )
+            return replace(report, files_seen=1)
         if source in LOCAL_HISTORY_DIRS or source == CHATGPT_SOURCE:
             reader = read_chatgpt_records(path, account) if source == CHATGPT_SOURCE else read_history_records(path, source, account)
             parsed = list(reader)

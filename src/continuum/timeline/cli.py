@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from .report import (
+    DEFAULT_MAX_CONTENT_CHARS,
     TimelineReportError,
     compare_reports,
     generate_timeline_report,
@@ -54,6 +55,33 @@ def add_timeline_parser(subparsers: argparse._SubParsersAction) -> argparse.Argu
     report.add_argument("--timeline", choices=("event", "message"), default="event")
     report.add_argument("--project-id", action="append", default=[])
     report.add_argument("--generated-at")
+    report.add_argument(
+        "--max-content-chars",
+        type=int,
+        default=DEFAULT_MAX_CONTENT_CHARS,
+        help=f"每条证据摘要的最大字符数，0 表示不截断（默认 {DEFAULT_MAX_CONTENT_CHARS}）。",
+    )
+    report.add_argument(
+        "--timezone",
+        help="展示与按日分组时区（默认读取 CONTINUUM_DISPLAY_TIMEZONE 或本机时区，如 Asia/Shanghai、+08:00、UTC）。",
+    )
+    report.add_argument(
+        "--ai-summary",
+        action="store_true",
+        help="启用 AI 增量摘要提炼并缓存到 timeline.db（需配置 OpenAI 兼容接口或 --ai-command；未配置或失败自动降级）。",
+    )
+    report.add_argument(
+        "--ai-base-url",
+        help="OpenAI 兼容接口地址（默认读取 CONTINUUM_AI_BASE_URL）。",
+    )
+    report.add_argument(
+        "--ai-model",
+        help="用于 AI 摘要的模型名称（默认读取 CONTINUUM_AI_MODEL）。",
+    )
+    report.add_argument(
+        "--ai-command",
+        help="自定义外部 AI 命令（默认读取 CONTINUUM_AI_COMMAND；通过 stdin 或 {prompt_file} 传入提示词并输出 JSON）。",
+    )
     report.add_argument("--json", action="store_true")
     listing = commands.add_parser("list", help="列出已保存的报告版本。")
     listing.add_argument("--timeline-db", type=Path, default=_default_timeline_database())
@@ -85,6 +113,12 @@ def run_timeline_command(arguments: argparse.Namespace) -> int:
                 timeline=arguments.timeline,
                 project_ids=arguments.project_id,
                 generated_at=arguments.generated_at,
+                max_content_chars=arguments.max_content_chars,
+                display_timezone=arguments.timezone,
+                ai_summary=arguments.ai_summary,
+                ai_base_url=arguments.ai_base_url,
+                ai_model=arguments.ai_model,
+                ai_command=arguments.ai_command,
             ).to_dict()
         elif arguments.timeline_command == "list":
             result = list_reports(arguments.timeline_db)

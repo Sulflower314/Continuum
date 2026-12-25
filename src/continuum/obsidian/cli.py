@@ -15,6 +15,7 @@ from .home import (
     default_vault_dir,
     generate_task_home,
 )
+from .styles import write_css_snippet
 
 
 def default_task_database_path() -> Path:
@@ -124,11 +125,57 @@ def add_obsidian_parser(subparsers: argparse._SubParsersAction) -> argparse.Argu
         metavar="ISO8601",
         help="指定生成时间；默认取允许导出的最新任务 updated_at，空快照使用固定的 epoch，保证重复生成稳定。",
     )
+    task_home.add_argument(
+        "--timezone",
+        help="展示用本地时区（默认读取 CONTINUUM_DISPLAY_TIMEZONE 或本机时区，如 Asia/Shanghai、+08:00、UTC）。",
+    )
+
+    css = commands.add_parser("css", help="生成 Linear 极简指挥官风格的 Obsidian CSS Snippet。")
+    css.add_argument(
+        "--snippet-path",
+        type=Path,
+        required=True,
+        help="CSS 文件写入路径（例如 <Vault>/.obsidian/snippets/continuum-linear.css）。",
+    )
+    css.add_argument(
+        "--repository-root",
+        type=Path,
+        default=default_repository_root(),
+        help="源码仓库根目录保护边界。",
+    )
+    css.add_argument(
+        "--enable",
+        action="store_true",
+        help="若目标位于 .obsidian/snippets/ 下，自动在 appearance.json 中启用该 CSS Snippet。",
+    )
+    css.add_argument("--dry-run", action="store_true", help="只校验并预览，不写入文件。")
+    css.add_argument("--json", action="store_true", help="以 JSON 输出结果。")
     return task_home
 
 
 def run_obsidian_command(arguments: argparse.Namespace) -> int:
     """执行 Obsidian 子命令并返回稳定退出码。"""
+
+    if arguments.obsidian_command == "css":
+        try:
+            result = write_css_snippet(
+                arguments.snippet_path,
+                repository_root=arguments.repository_root,
+                enable=arguments.enable,
+                dry_run=arguments.dry_run,
+            )
+        except ValueError as error:
+            print(f"错误: {error}", file=sys.stderr)
+            return 2
+        except OSError as error:
+            print(f"错误: 无法写入 CSS Snippet: {error}", file=sys.stderr)
+            return 1
+        if arguments.json:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        state = "预览" if result["dry_run"] else "已生成"
+        print(f"{state} CSS Snippet: {result['snippet_path']}（已启用: {result['enabled']}）")
+        return 0
 
     if arguments.obsidian_command != "task-home":
         print("错误: 未知的 Obsidian 子命令", file=sys.stderr)
@@ -144,6 +191,7 @@ def run_obsidian_command(arguments: argparse.Namespace) -> int:
             project_ids=project_ids,
             scope=scope,
             generated_at=arguments.generated_at,
+            display_timezone=getattr(arguments, "timezone", None),
             dry_run=arguments.dry_run,
         )
     except (TaskHomeError, TaskStoreError, ValueError) as error:

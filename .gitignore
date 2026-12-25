@@ -44,12 +44,24 @@ desktop.ini
 .env
 .env.*
 !.env.example
+.envrc
 *.local
 *.local.*
 config.local.*
 config.private.*
 private/
 secrets/
+secrets.*
+credentials.json
+token.json
+auth.json
+cookies.txt
+.npmrc
+.pypirc
+.mcp.json
+mcp.json
+callers.json
+conversations.json
 
 # ---- 个人档案数据（真实数据只放在仓库外，见 .env.example） ----
 data/
@@ -100,11 +112,15 @@ id_ecdsa.*
 id_ed25519
 id_ed25519.*
 
-# ---- 归档、导出、备份与 Obsidian Vault（含其中的 JSONL 数据） ----
+# ---- 归档、导出、备份与 Obsidian Vault（含其中的 JSONL 与压缩导出包） ----
 archive/
 exports/
 backups/
 vault/
+.obsidian/
+*.zip
+*.zst
+*.zstd
 
 # ---- JSONL 数据：默认全部忽略，仅放行根目录 tests/synthetic_fixtures 下的人工合成夹具 ----
 *.jsonl

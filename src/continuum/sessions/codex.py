@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
+import re
+import sqlite3
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .common import iter_json_objects, make_record, stable_message_id, unique_message_id
 
@@ -52,6 +56,33 @@ def _update_context(record: dict[str, Any], payload: dict[str, Any], state: dict
         if isinstance(value, str) and value:
             state["workspace"] = value
             break
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _timestamps_close(left: Any, right: Any, *, max_diff_seconds: float = 2.0) -> bool:
+    if left is None or right is None:
+        return False
+    if str(left) == str(right):
+        return True
+    parsed_left = _parse_timestamp(left)
+    parsed_right = _parse_timestamp(right)
+    if parsed_left is None or parsed_right is None:
+        return False
+    return abs((parsed_left - parsed_right).total_seconds()) <= max_diff_seconds
 
 
 def _is_internal_user_message(payload: dict[str, Any]) -> bool:
@@ -196,8 +227,7 @@ def normalize_codex_record(
             and (
                 explicit_id is not None
                 and previous.get("message_id") == str(explicit_id)
-                or timestamp is not None
-                and previous.get("timestamp") == str(timestamp)
+                or _timestamps_close(previous.get("timestamp"), timestamp)
             )
         )
     if same_identity:
@@ -245,3 +275,127 @@ def iter_codex_rollout(path: Path | str, *, account: str = "local") -> Iterator[
         if normalized is not None:
             normalized["account"] = account
             yield normalized
+
+
+_STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$", re.IGNORECASE)
+
+
+def is_codex_history_sqlite(path: Path | str) -> bool:
+    """判断路径是否为 Codex 本地 thread_history SQLite 数据库。"""
+    file_path = Path(path)
+    return (
+        file_path.suffix.lower() in {".sqlite", ".db"}
+        and file_path.name.lower().startswith("thread_history")
+    )
+
+
+def _load_codex_thread_workspaces(codex_dir: Path) -> dict[str, str]:
+    """从同目录最新 state_*.sqlite 中只读加载 thread_id -> cwd 映射。"""
+    candidates: list[tuple[int, Path]] = []
+    if codex_dir.is_dir():
+        for entry in codex_dir.iterdir():
+            match = _STATE_DB_RE.fullmatch(entry.name)
+            if match and entry.is_file():
+                candidates.append((int(match.group(1)), entry))
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    state_path = candidates[0][1]
+    workspaces: dict[str, str] = {}
+    try:
+        uri = state_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            con.execute("PRAGMA query_only = ON")
+            for thread_id, cwd in con.execute("SELECT id, cwd FROM threads").fetchall():
+                if thread_id and isinstance(cwd, str) and cwd.strip():
+                    workspaces[str(thread_id)] = cwd.strip()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    return workspaces
+
+
+def _ms_to_iso_utc(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        ms = int(value)
+    except (TypeError, ValueError):
+        return None
+    if ms <= 0:
+        return None
+    dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def iter_codex_sqlite_history(
+    path: Path | str,
+    *,
+    account: str = "local",
+    skip_session_ids: Iterable[str] = (),
+) -> Iterator[dict[str, Any]]:
+    """只读解析 Codex thread_history_*.sqlite，补齐已被清理 rollout JSONL 的历史对话。"""
+    sqlite_path = Path(path).expanduser().resolve()
+    skipped = {str(sid) for sid in skip_session_ids if str(sid)}
+    workspaces = _load_codex_thread_workspaces(sqlite_path.parent)
+    uri = sqlite_path.as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        con.execute("PRAGMA query_only = ON")
+        tables = {
+            row[0]
+            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "thread_items" not in tables:
+            return
+        rows = con.execute(
+            """
+            SELECT thread_id, turn_id, item_id, item_type, created_at_ms, item_json
+            FROM thread_items
+            WHERE item_type IN ('userMessage', 'agentMessage')
+            ORDER BY thread_id, rollout_ordinal, created_at_ms, item_id
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    used_ids_by_thread: dict[str, dict[str, int]] = {}
+    for thread_id, turn_id, item_id, item_type, created_at_ms, item_json in rows:
+        sid = str(thread_id or "").strip()
+        if not sid or sid in skipped:
+            continue
+        try:
+            payload = json.loads(item_json) if isinstance(item_json, str) else {}
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if item_type == "userMessage":
+            role = "user"
+            content = _extract_codex_text(payload.get("content"))
+        else:
+            role = "assistant"
+            content = _extract_codex_text(payload.get("text") or payload.get("content"))
+        if not content.strip():
+            continue
+        timestamp = _ms_to_iso_utc(created_at_ms)
+        turn_part = str(turn_id or "")
+        item_part = str(item_id or payload.get("id") or "")
+        if item_part:
+            base_id = f"sqlite:{turn_part}:{item_part}" if turn_part else f"sqlite:{item_part}"
+        else:
+            base_id = stable_message_id(SOURCE, sid, role, content, timestamp)
+        thread_used = used_ids_by_thread.setdefault(sid, {})
+        message_id = unique_message_id(base_id, thread_used)
+        yield make_record(
+            source=SOURCE,
+            account=account,
+            workspace=workspaces.get(sid, ""),
+            session_id=sid,
+            message_id=message_id,
+            role=role,
+            content=content,
+            event_time=timestamp,
+        )

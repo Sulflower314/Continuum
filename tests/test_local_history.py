@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +56,57 @@ class LocalHistoryTests(unittest.TestCase):
             [(line, record["session_id"], record["message_id"], record["content"]) for line, record in records],
             [(1, "thread-1", "step:0", "Question"), (3, "thread-1", "step:2", "Answer")],
         )
+
+    def test_antigravity_prefers_transcript_full_and_enriches_workspace_and_subagent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "antigravity"
+            logs_parent = base / "brain" / "parent-conv" / ".system_generated" / "logs"
+            logs_child = base / "brain" / "child-conv" / ".system_generated" / "logs"
+            logs_parent.mkdir(parents=True)
+            logs_child.mkdir(parents=True)
+
+            # compact transcript has truncated text; transcript_full has complete text
+            (logs_parent / "transcript.jsonl").write_bytes(
+                b"\n".join(json_lines([{"type": "USER_INPUT", "step_index": 0, "content": "Short...", "truncated_fields": ["content"]}]))
+            )
+            (logs_parent / "transcript_full.jsonl").write_bytes(
+                b"\n".join(json_lines([{"type": "USER_INPUT", "step_index": 0, "content": "Complete full user request text"}]))
+            )
+            (logs_child / "transcript.jsonl").write_bytes(
+                b"\n".join(json_lines([{"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Subagent findings"}]))
+            )
+
+            cs_db = base / "conversation_summaries.db"
+            con = sqlite3.connect(cs_db)
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, workspace_uris TEXT,
+                    project_id TEXT, agent_name TEXT, parent_conversation_id TEXT
+                )
+                """
+            )
+            con.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("parent-conv", "示例项目优化", '["file:///D:/Projects/demo"]', "proj", "", ""),
+                    ("child-conv", "", "", "proj", "research", "parent-conv"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            parent_recs = list(read_history_records(logs_parent / "transcript.jsonl", "antigravity", "local"))
+            self.assertEqual(len(parent_recs), 1)
+            self.assertEqual(parent_recs[0][1]["content"], "Complete full user request text")
+            self.assertEqual(parent_recs[0][1]["workspace"], "D:/Projects/demo")
+            self.assertIsNone(parent_recs[0][1].get("branch_id"))
+
+            child_recs = list(read_history_records(logs_child / "transcript.jsonl", "antigravity", "local"))
+            self.assertEqual(len(child_recs), 1)
+            self.assertEqual(child_recs[0][1]["workspace"], "D:/Projects/demo")
+            self.assertEqual(child_recs[0][1]["branch_id"], "subagent:research")
+            self.assertEqual(child_recs[0][1]["parent_message_id"], "parent:parent-conv")
 
     def test_dsh_discards_injected_user_shaped_events(self):
         path = Path("thread-1/session.v4.jsonl")

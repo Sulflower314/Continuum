@@ -22,3 +22,14 @@ ctm timeline compare monthly-2026-01-event-v1 monthly-2026-01-event-v2
 ```
 
 报告文件位于 Obsidian 生成目录下的 `报告/时间线/`，`00 索引.md` 列出所有已保存版本。手工修改报告或索引后，生成器会拒绝覆盖，避免丢失人工内容。
+
+## 可选 AI 增量摘要
+
+默认情况下，时间线报告完全在本地离线生成，不向外部模型发送任何数据。
+
+如需启用 AI 复盘摘要，可传入 `--ai-summary`，并通过以下任一通用方式接入你偏好的模型（未配置或调用失败时会自动降级为离线确定性摘要）：
+
+- **OpenAI 兼容接口**：设置 `CONTINUUM_AI_BASE_URL`、`CONTINUUM_AI_MODEL`（及可选 `CONTINUUM_AI_API_KEY`），或通过 `--ai-base-url`、`--ai-model` 指定。
+- **自定义外部命令**：设置 `CONTINUUM_AI_COMMAND` 或传入 `--ai-command`（通过 `stdin` 或 `{prompt_file}` 接收提示词，并从 `stdout` 返回 JSON）。
+
+> 隐私提示：显式开启 `--ai-summary` 时，工具会将当期部分会话的首尾摘要片段与任务变更说明发送至你配置的模型接口或命令，请按自身隐私要求选择本地模型或受信任的服务。
