@@ -69,6 +69,45 @@ MCP 和 HTTP 共用以下受限读取操作。
 
 语义召回按用途限制结果数和预算。返回值包含 `budget_used`、`budget_limit`、`budget_unit` 和 `truncated`。当前 `budget_unit` 是基于 UTF-8 字节的保守估算，不等同于目标模型 tokenizer 的精确计费。
 
-## 真实服务边界
+## 真实服务边界与本地启动
 
-Hindsight 适配器针对 v1.3.3 的 `/v1/default/banks/{bank_id}/memories` 和 `/memories/recall` 路径构造请求。写入内容使用审核后的最小事实，采用 `chunks` 模式，并将本地 `memory_id` 放进 metadata。召回结果缺少本地 ID 时会被丢弃。当前仓库使用 Fake 后端验证协议和生命周期，尚未在本机启动 Hindsight、配置模型或完成真实质量实验。
+Hindsight 适配器针对 v1.3.3+ / v1.4.x 的 `/v1/default/banks/{bank_id}/memories`、`/memories/recall` 和 `/documents/{document_id}` 路径构造请求。写入内容使用审核后的最小事实，并将本地 `memory_id` 放进 metadata；在 Hindsight 1.4.x 中，写入抽取模式由服务端决定（`HINDSIGHT_API_LLM_PROVIDER=none` 时强制纯切片 `chunks`；配置 `openai-codex` 等真实 LLM 时自动执行实体图谱抽取与语义整理）。召回请求按 `max_tokens` 映射 `budget`（`low` / `mid` / `high`），查询 `["world", "experience"]` 并兼容 `scores.final` 与旧版顶层 `score`。召回结果缺少本地 ID 或未通过本地状态、scope、证据版本复核时会被丢弃。`ctm memory work --hindsight-url ...` 会同时同步已审核记忆（`retain`）并清理已撤回记忆的派生文档（`delete`）。
+
+### 从原始证据自动提炼候选卡片（LLM 提取 + 人工审核）
+
+`ctm memory extract` 支持使用真实 LLM 从 `evidence.db` 的用户原话中自动提炼结构化候选记忆（主体、属性、值、类型、置信度与 ISO 时间区间），自动跳过寒暄、不确定猜测、非用户发言、幻觉 `evidence_id` 与提示注入；默认探测本机 `codex` 时强制启用 `--ignore-user-config --ignore-rules --ephemeral --sandbox read-only` 并在空临时目录运行，隔离本机 MCP、hooks 与会话持久化。所有提炼结果仅进入 `pending` 队列，必须人工审核后才会生效或同步到 Hindsight。
+
+```powershell
+# 自动探测本机已登录的 codex CLI 提炼候选（免额外 API Key）
+ctm memory --db .\memory.db extract --evidence-db .\evidence.db --scope project:continuum --mode llm
+
+# 或接入任意 OpenAI 兼容接口（API Key 通过环境变量 CONTINUUM_AI_API_KEY 提供）
+ctm memory --db .\memory.db extract --evidence-db .\evidence.db --mode llm `
+  --ai-base-url https://api.openai.com/v1 --ai-model gpt-4o-mini
+
+# 仅预览提炼结果，不写入数据库
+ctm memory --db .\memory.db extract --evidence-db .\evidence.db --dry-run
+```
+
+### 在 Windows 上本地启动 Hindsight 1.4.1（免 Docker）
+
+在仓库外独立虚拟环境中安装 `hindsight-api-slim[local-onnx,embedded-db]`（内置 `pg0` + 多语言本地 ONNX 向量模型 `intfloat/multilingual-e5-small` + `rrf` 重排）：
+
+```powershell
+$venvDir = "$env:LOCALAPPDATA\Continuum\hindsight-venv"
+python -m venv $venvDir
+& "$venvDir\Scripts\python.exe" -m pip install "hindsight-api-slim[local-onnx,embedded-db]"
+
+# 方案 A（推荐）：复用本机已登录的 Codex OAuth 开启真实 LLM 实体图谱联想
+$env:HINDSIGHT_API_LLM_PROVIDER = "openai-codex"
+# 方案 B：若需零 LLM 费用纯向量语义检索，可设为 "none"
+# $env:HINDSIGHT_API_LLM_PROVIDER = "none"
+
+$env:HINDSIGHT_API_EMBEDDINGS_PROVIDER = "onnx"
+$env:HINDSIGHT_API_RERANKER_PROVIDER = "rrf"
+$env:HINDSIGHT_API_HOST = "127.0.0.1"
+$env:HINDSIGHT_API_PORT = "8888"
+& "$venvDir\Scripts\hindsight-api.exe"
+```
+
+启动后即可通过 `--hindsight-url http://127.0.0.1:8888` 接入 `ctm memory work` 或 `ctm gateway`。实测联调结果见 [`docs/memory-evaluation.md`](memory-evaluation.md)。

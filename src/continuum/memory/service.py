@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from .backend import DisabledMemoryBackend, MemoryBackend
+from .backend import DisabledMemoryBackend, MemoryBackend, bank_id_for_scope
 from .evidence_reader import EvidenceReader
 from .models import RecallItem
 from .store import MemoryNotFoundError, MemoryStore
@@ -186,7 +186,7 @@ class MemoryService:
 
 
 def _bank_for_scope(scope: str) -> str:
-    return "continuum-" + scope.replace(":", "-").replace("/", "-")
+    return bank_id_for_scope(scope)
 
 
 def _valid_at(start: str | None, end: str | None, point: str) -> bool:

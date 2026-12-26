@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .backend import MemoryBackend
+from .backend import MemoryBackend, bank_id_for_scope
 from .models import CandidateStatus, MemoryStatus, SemanticMemory
 from .store import MemoryStore
 
@@ -13,7 +13,7 @@ class ExtractionQueue:
     def __init__(self, store: MemoryStore, backend: MemoryBackend, *, bank_for_scope: Callable[[str], str] | None = None) -> None:
         self.store = store
         self.backend = backend
-        self.bank_for_scope = bank_for_scope or (lambda scope: "continuum-" + scope.replace(":", "-"))
+        self.bank_for_scope = bank_for_scope or bank_id_for_scope
 
     def process_one(self) -> SemanticMemory | None:
         candidate = self.store.claim_next_candidate()
@@ -67,6 +67,9 @@ class ExtractionQueue:
             if job["action"] != "delete" or deleted >= limit:
                 continue
             memory = self.store.get_memory(str(job["memory_id"]))
+            if memory.status == MemoryStatus.APPROVED:
+                self.store.mark_sync_job(str(job["job_id"]), "cancelled")
+                continue
             self.backend.delete(bank_id=self.bank_for_scope(memory.scope), document_id=memory.memory_id)
             self.store.mark_sync_job(str(job["job_id"]), "succeeded")
             deleted += 1

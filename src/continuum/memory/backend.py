@@ -77,8 +77,34 @@ class FakeMemoryBackend:
         self.documents.pop(document_id, None)
 
 
+def bank_id_for_scope(scope: str) -> str:
+    """将 Continuum scope 映射为稳定的 Hindsight bank_id。"""
+    return "continuum-" + scope.replace(":", "-").replace("/", "-")
+
+
+def _recall_budget_level(max_tokens: int) -> str:
+    if max_tokens <= 600:
+        return "low"
+    if max_tokens <= 1500:
+        return "mid"
+    return "high"
+
+
+def _extract_recall_score(item: dict[str, Any]) -> float | None:
+    score = item.get("score")
+    if isinstance(score, (int, float)):
+        return float(score)
+    scores = item.get("scores")
+    if isinstance(scores, dict):
+        for key in ("final", "semantic", "reranker", "keyword"):
+            value = scores.get(key)
+            if isinstance(value, (int, float)):
+                return float(value)
+    return None
+
+
 class HindsightMemoryBackend:
-    """Hindsight v1.3.3 的最小 HTTP 适配层。
+    """Hindsight v1.3.3+ / v1.4.x 的最小 HTTP 适配层。
 
     Continuum 只把已经审核的最小事实写入 Hindsight，并把本地 memory_id
     放进 metadata。返回结果仍需经过本地状态和证据复核。
@@ -86,7 +112,13 @@ class HindsightMemoryBackend:
 
     name = "hindsight"
 
-    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 60.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
@@ -116,7 +148,7 @@ class HindsightMemoryBackend:
 
     def retain(self, *, bank_id: str, document_id: str, content: str, metadata: dict[str, str]) -> str:
         operation_id = str(uuid.uuid4())
-        payload = {
+        payload: dict[str, Any] = {
             "items": [{
                 "content": content,
                 "document_id": document_id,
@@ -124,6 +156,7 @@ class HindsightMemoryBackend:
                 "timestamp": "unset",
                 "context": "continuum-approved-memory",
             }],
+            # 保留旧版 v1.3.3 兼容字段；Hindsight 1.4.x 的抽取模式由服务端 LLM_PROVIDER 或 bank 配置决定
             "retain_extraction_mode": "chunks",
             "operation_id": operation_id,
         }
@@ -133,12 +166,10 @@ class HindsightMemoryBackend:
     def recall(self, *, bank_id: str, query: str, limit: int, max_tokens: int) -> list[BackendRecall]:
         payload = {
             "query": query,
-            "types": ["world"],
-            "limit": limit,
-            "budget": max_tokens,
+            "types": ["world", "experience"],
+            "budget": _recall_budget_level(max_tokens),
             "max_tokens": max_tokens,
-            "include_entities": False,
-            "include_raw_content": False,
+            "include": {"entities": None, "chunks": None},
         }
         result = self._request("POST", f"/v1/default/banks/{bank_id}/memories/recall", payload)
         raw_results = result.get("results", [])
@@ -154,9 +185,14 @@ class HindsightMemoryBackend:
                 memory_id = metadata.get("memory_id", memory_id)
             if not isinstance(memory_id, str) or not memory_id:
                 continue
-            score = item.get("score")
-            output.append(BackendRecall(memory_id, float(score) if isinstance(score, (int, float)) else None))
+            output.append(BackendRecall(memory_id, _extract_recall_score(item)))
         return output[:limit]
 
     def delete(self, *, bank_id: str, document_id: str) -> None:
-        self._request("DELETE", f"/v1/default/banks/{bank_id}/documents/{document_id}")
+        try:
+            self._request("DELETE", f"/v1/default/banks/{bank_id}/documents/{document_id}")
+        except RuntimeError as error:
+            message = str(error)
+            if "Hindsight HTTP 404:" in message and "document" in message.lower():
+                return
+            raise

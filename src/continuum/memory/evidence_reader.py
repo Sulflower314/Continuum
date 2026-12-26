@@ -123,6 +123,44 @@ class EvidenceReader:
         ).fetchone()
         return None if row is None else _evidence_result(row, include_version=True)
 
+    def list_messages(
+        self,
+        *,
+        role: str | None = "user",
+        source: str | None = None,
+        allowed_scopes: Iterable[str] = (),
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        scopes = tuple(allowed_scopes)
+        if not scopes or limit <= 0:
+            return []
+        conditions: list[str] = []
+        parameters: list[object] = []
+        if role is not None:
+            conditions.append("messages.role = ?")
+            parameters.append(role)
+        if source is not None:
+            conditions.append("messages.source = ?")
+            parameters.append(source)
+        scope_sql, scope_values = _scope_sql(scopes)
+        conditions.append(scope_sql)
+        parameters.extend(scope_values)
+        rows = self._db().execute(
+            f"""
+            SELECT messages.evidence_id, messages.source, messages.workspace, messages.session_id,
+                messages.role, messages.event_time, messages.event_time_raw, messages.current_version,
+                message_versions.version, message_versions.content, message_versions.message_time,
+                message_versions.message_time_raw
+            FROM messages JOIN message_versions ON message_versions.evidence_id = messages.evidence_id
+                AND message_versions.version = messages.current_version
+            WHERE {' AND '.join(conditions)}
+            ORDER BY messages.event_time IS NULL, messages.event_time DESC, messages.imported_at DESC, messages.evidence_id
+            LIMIT ?
+            """,
+            [*parameters, limit],
+        ).fetchall()
+        return [_evidence_result(row, include_version=True) for row in rows]
+
 
 def _scope_sql(scopes: tuple[str, ...]) -> tuple[str, list[str]]:
     clauses: list[str] = []

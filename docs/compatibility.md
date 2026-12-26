@@ -40,7 +40,7 @@ ctm sessions coverage --json
 | Windows | Windows 11 本地工作区 | Continuum 本地安装、`ctm --help`、`ctm --version` | 已验证 |
 | Python | 3.13.5，项目要求 3.11 或更高版本 | 项目测试和合成会话测试 | 已验证 |
 | CASS | `v0.11.0` | 上游 Windows x64 发布包和 PowerShell 安装入口 | 上游资料已核对，本地待接入验证 |
-| Hindsight | `v1.3.3` | 上游 Windows x86_64、Docker、pip、数据库和模型配置 | 上游资料已核对，本地待接入验证 |
+| Hindsight | `v1.4.1`（`hindsight-api-slim[local-onnx,embedded-db]`） | Windows 11 + Python 3.13.5 仓库外独立 venv、内置 `pg0`、`none` 无 LLM 模式 + `intfloat/multilingual-e5-small` ONNX + `rrf`，已实测 `retain` / `recall` / `delete` 与小样本对照评测 | 已联调验证 |
 | Obsidian | 未锁定版本 | 只记录生成视图边界 | 待验证 |
 | AgentCast（可选） | 外部 Agent 调度器 | 可选配合使用 | 不属于项目运行时依赖 |
 
@@ -48,6 +48,6 @@ ctm sessions coverage --json
 
 - 上游资料包括版本发布页、安装文档、配置文档和官方隐私或导出说明。它们只说明组件自身的支持范围和获取方式，不替代本项目的脱敏样本验证。
 - 本地测试只覆盖 Continuum 的 Python 工程、`ctm` CLI、合成会话记录和证据层导入，不代表外部客户端已经安装、启动或联调。
-- CASS 和 Hindsight 尚未在本机安装、启动或接入。Obsidian 尚未作为事实来源接入。
+- CASS 尚未在本机安装、启动或接入；Hindsight 1.4.1 已在仓库外独立虚拟环境完成本地启动与合成小样本端到端联调（见 [`docs/memory-evaluation.md`](memory-evaluation.md)）。Obsidian 尚未作为事实来源接入。
 
-Issue #7 的 Fake 后端和 Hindsight HTTP 请求合同已通过本地合成测试。Hindsight 真实服务、模型配置和端到端召回质量尚未在本机验证。
+Issue #7 的 Fake 后端与真实 Hindsight 1.4.1 HTTP 契约（`retain`、`recall`、`delete`）及合成小样本端到端召回质量已在本机验证通过。真实个人历史库回填仍按需人工审核推进。

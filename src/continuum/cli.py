@@ -179,6 +179,19 @@ def build_parser() -> argparse.ArgumentParser:
     work = memory_commands.add_parser("work", help="处理提取队列并同步已审核记忆。")
     work.add_argument("--hindsight-url")
     work.add_argument("--limit", type=int, default=100)
+    extract = memory_commands.add_parser("extract", help="从原始证据中自动提炼待审核候选记忆卡片（不自动批准）。")
+    extract.add_argument("--evidence-db", type=Path, default=_default_evidence_database())
+    extract.add_argument("--scope", action="append", default=[])
+    extract.add_argument("--source")
+    extract.add_argument("--mode", default="auto", choices=("auto", "llm", "rule"))
+    extract.add_argument("--ai-command", help="外部 LLM 提取命令（默认自动探测本机 codex exec）。")
+    extract.add_argument("--ai-base-url", help="通用 OpenAI 兼容接口地址。")
+    extract.add_argument("--ai-model", help="通用 OpenAI 兼容模型名。")
+    extract.add_argument("--ai-api-key-env", default="CONTINUUM_AI_API_KEY", help="API Key 环境变量名。")
+    extract.add_argument("--limit", type=int, default=50, help="最多扫描的用户消息条数。")
+    extract.add_argument("--batch-size", type=int, default=10, help="每批送入 LLM 的消息条数。")
+    extract.add_argument("--min-confidence", type=float, default=0.6)
+    extract.add_argument("--dry-run", action="store_true", help="只预览提炼出的候选卡片，不写入记忆库。")
 
     from .obsidian.cli import add_obsidian_parser
     from .timeline.cli import add_timeline_parser
@@ -303,6 +316,16 @@ def _default_task_database() -> Path:
     return Path.home() / ".continuum" / "tasks.db"
 
 
+def _default_evidence_database() -> Path:
+    configured = os.environ.get("CONTINUUM_EVIDENCE_DB")
+    if configured:
+        return Path(configured)
+    data_dir = os.environ.get("CONTINUUM_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "evidence.db"
+    return Path.home() / ".continuum" / "evidence.db"
+
+
 def _default_memory_database() -> Path:
     configured = os.environ.get("CONTINUUM_MEMORY_DB")
     if configured:
@@ -315,6 +338,10 @@ def _default_memory_database() -> Path:
 
 def _run_memory_command(arguments: argparse.Namespace) -> int:
     try:
+        if arguments.memory_command == "extract" and arguments.dry_run:
+            result = _run_memory_extract(None, arguments)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
         with MemoryStore(arguments.db) as store:
             if arguments.memory_command == "enqueue":
                 candidate_id = store.enqueue_candidate(
@@ -340,18 +367,134 @@ def _run_memory_command(arguments: argparse.Namespace) -> int:
                     actor=arguments.actor, reason=arguments.reason, expected_revision=arguments.expected_revision,
                     valid_from=arguments.valid_from, valid_to=arguments.valid_to,
                 ).to_dict()
+            elif arguments.memory_command == "extract":
+                result = _run_memory_extract(store, arguments)
             else:
-                backend = HindsightMemoryBackend(arguments.hindsight_url) if arguments.hindsight_url else DisabledMemoryBackend()
+                backend = (
+                    HindsightMemoryBackend(arguments.hindsight_url)
+                    if arguments.hindsight_url
+                    else DisabledMemoryBackend()
+                )
                 queue = ExtractionQueue(store, backend)
                 result = {
                     "processed": [memory.to_dict() for memory in queue.process_all(arguments.limit)],
                     "synced": [] if not arguments.hindsight_url else [memory.to_dict() for memory in queue.sync_approved(arguments.limit)],
+                    "deleted": 0 if not arguments.hindsight_url else queue.delete_retracted(arguments.limit),
                 }
     except (OSError, ValueError, RuntimeError) as error:
         print(f"错误: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
+
+
+def _run_memory_extract(store: MemoryStore | None, arguments: argparse.Namespace) -> dict[str, object]:
+    from .memory.evidence_reader import EvidenceReader
+    from .memory.extraction import (
+        LLMExtractorConfig,
+        LLMMemoryExtractor,
+        RuleMemoryExtractor,
+        resolve_default_codex_command,
+    )
+
+    scopes = tuple(arguments.scope) if arguments.scope else ("*",)
+    with EvidenceReader(arguments.evidence_db) as reader:
+        messages = reader.list_messages(role="user", source=arguments.source, allowed_scopes=scopes, limit=arguments.limit)
+
+    rule_extractor = RuleMemoryExtractor()
+    command = arguments.ai_command
+    base_url = arguments.ai_base_url
+    model = arguments.ai_model
+    api_key = os.environ.get(arguments.ai_api_key_env) or None
+    if arguments.mode in {"auto", "llm"} and not command and not (base_url and model):
+        command = resolve_default_codex_command()
+
+    use_llm = arguments.mode == "llm" or (arguments.mode == "auto" and bool(command or (base_url and model)))
+    extractor: LLMMemoryExtractor | RuleMemoryExtractor
+    if use_llm:
+        extractor = LLMMemoryExtractor(
+            LLMExtractorConfig(
+                command=command,
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                min_confidence=arguments.min_confidence,
+                fallback_to_rule=(arguments.mode != "llm"),
+            ),
+            rule_fallback=rule_extractor,
+        )
+    else:
+        extractor = rule_extractor
+
+    batch_size = max(1, int(arguments.batch_size))
+    extracted_all = []
+    seen_batch_keys: set[tuple[str, str, str, str]] = set()
+    modes: list[str] = []
+    fallback_reasons: list[str] = []
+    for index in range(0, len(messages), batch_size):
+        batch = messages[index : index + batch_size]
+        batch_result = extractor.extract_batch(batch)
+        modes.append(batch_result.mode)
+        if batch_result.fallback_reason:
+            fallback_reasons.append(batch_result.fallback_reason)
+        for cand in batch_result.candidates:
+            key = (cand.evidence_id, cand.fact.subject.lower(), cand.fact.predicate.lower(), cand.fact.value.lower())
+            if key in seen_batch_keys:
+                continue
+            seen_batch_keys.add(key)
+            extracted_all.append(cand)
+
+    enqueued_count = 0
+    duplicates_skipped = 0
+    skipped_retracted = 0
+    pending_created = 0
+    if store is not None and not arguments.dry_run:
+        existing_memories = {m.memory_id for m in store.list_memories()}
+        new_candidate_ids: list[str] = []
+        for item in extracted_all:
+            returned_id = store.enqueue_candidate(
+                content=item.fact.content,
+                subject=item.fact.subject,
+                predicate=item.fact.predicate,
+                value=item.fact.value,
+                kind=item.fact.kind,
+                scope=item.scope,
+                sensitivity="normal",
+                evidence_ids=(item.evidence_id,),
+                evidence_versions=(item.evidence_version,),
+                confidence=item.fact.confidence,
+                source_role="user",
+                valid_from=item.fact.valid_from,
+                valid_to=item.fact.valid_to,
+            )
+            if returned_id is None:
+                skipped_retracted += 1
+            elif returned_id in existing_memories or returned_id in new_candidate_ids:
+                duplicates_skipped += 1
+            elif returned_id.startswith("cand-"):
+                new_candidate_ids.append(returned_id)
+                enqueued_count += 1
+            else:
+                duplicates_skipped += 1
+
+        for candidate_id in new_candidate_ids:
+            memory = store.create_memory_from_candidate(candidate_id)
+            if memory.memory_id not in existing_memories and memory.status in {MemoryStatus.PENDING, MemoryStatus.DISPUTED}:
+                pending_created += 1
+                existing_memories.add(memory.memory_id)
+
+    return {
+        "messages_scanned": len(messages),
+        "candidates_extracted": len(extracted_all),
+        "candidates_enqueued": enqueued_count,
+        "duplicates_skipped": duplicates_skipped,
+        "skipped_retracted": skipped_retracted,
+        "pending_memories_created": pending_created,
+        "dry_run": bool(arguments.dry_run),
+        "modes": sorted(set(modes)),
+        "fallback_reasons": fallback_reasons,
+        "candidates": [item.to_dict() for item in extracted_all],
+    }
 
 
 def _run_task_command(arguments: argparse.Namespace) -> int:
