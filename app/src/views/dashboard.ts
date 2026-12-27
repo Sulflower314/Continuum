@@ -247,7 +247,25 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
     if (points.length === 0) {
       return '<div class="dash-empty">暂无每日 Token 趋势数据</div>';
     }
-    const recent = points.slice(-21);
+    const byDate = new Map(points.map((p) => [p.date, p]));
+    const latestStr = points[points.length - 1].date;
+    const endDate = new Date(`${latestStr}T12:00:00`);
+    const days = 21;
+    const recent: DailyUsagePoint[] = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const cur = new Date(endDate);
+      cur.setDate(endDate.getDate() - i);
+      const iso = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}-${String(cur.getDate()).padStart(2, "0")}`;
+      recent.push(
+        byDate.get(iso) ?? {
+          date: iso,
+          exact_tokens: 0,
+          exact_cost_usd: 0,
+          exact_requests: 0,
+          estimated_tokens: 0,
+        },
+      );
+    }
     const maxTotal = Math.max(1, ...recent.map((p) => p.exact_tokens + p.estimated_tokens));
     const midTotal = Math.round(maxTotal / 2);
 
@@ -257,7 +275,10 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
         const estPct = (p.estimated_tokens / maxTotal) * 100;
         const showLabel = idx === 0 || idx === recent.length - 1 || idx % 4 === 0;
         const dayLabel = showLabel ? p.date.slice(5) : "";
-        const tip = `${p.date} · 精确 ${fmtNum(p.exact_tokens)} (${fmtUsd(p.exact_cost_usd)}) · 估算 ${fmtNum(p.estimated_tokens)}`;
+        const tip =
+          p.exact_tokens + p.estimated_tokens > 0
+            ? `${p.date} · 精确 ${fmtNum(p.exact_tokens)} (${fmtUsd(p.exact_cost_usd)}) · 估算 ${fmtNum(p.estimated_tokens)}`
+            : `${p.date} · 无消耗记录`;
         return `
           <div class="trend-col" title="${esc(tip)}" data-open-report="daily" data-report-key="${esc(p.date)}">
             <div class="trend-bar-wrap">
