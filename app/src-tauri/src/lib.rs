@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use ctm_core::{
-    ContinuumPaths, ControlPanelConfig, GraphSnapshot, MemoryCard, MemoryStats, MemoryStore,
+    AnalyticsEngine, ContinuumPaths, ControlPanelConfig, DashboardAnalytics, GraphSnapshot,
+    MemoryCard, MemoryStats, MemoryStore, ReportDetail, ReportListItem, ReportReader,
     ReviewAction, TaskItem, TaskStore,
 };
 use serde::{Deserialize, Serialize};
@@ -670,11 +671,109 @@ fn run_graph_now_inner() -> Result<ActionResult, String> {
     })
 }
 
+#[tauri::command]
+async fn get_dashboard_analytics(range: Option<String>) -> Result<DashboardAnalytics, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let engine = AnalyticsEngine::new(&paths.evidence_db);
+        engine
+            .compute(range.as_deref().unwrap_or("30d"))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn list_reports(period: String, limit: Option<usize>) -> Result<Vec<ReportListItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let reader = ReportReader::new(&paths.evidence_db, &paths.timeline_db);
+        reader
+            .list_reports(&period, limit.unwrap_or(60))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_report_detail(period: String, key: String) -> Result<ReportDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let reader = ReportReader::new(&paths.evidence_db, &paths.timeline_db);
+        reader
+            .get_report_detail(&period, &key)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn generate_report_now(
+    period: String,
+    year: i32,
+    month: Option<u32>,
+    with_ai: bool,
+) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((py, mut base_args)) = find_python_ctm() else {
+            return Err("未找到本机 ctm 环境，无法生成正式版本化报告".to_string());
+        };
+        if period != "monthly" && period != "annual" {
+            return Err("正式版本化报告仅支持 monthly（月报）或 annual（年报）；日报由 Rust 实时聚合".to_string());
+        }
+        base_args.extend([
+            "timeline".into(),
+            "report".into(),
+            "--period".into(),
+            period.clone(),
+            "--year".into(),
+            year.to_string(),
+        ]);
+        if period == "monthly" {
+            if let Some(m) = month {
+                base_args.extend(["--month".into(), m.to_string()]);
+            }
+        }
+        if with_ai {
+            base_args.push("--ai-summary".into());
+        }
+        base_args.push("--json".into());
+
+        let output = new_hidden_command(py.to_string_lossy().as_ref())
+            .args(&base_args)
+            .output()
+            .map_err(|e| format!("生成时间线报告失败: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() {
+            return Err(if stderr.is_empty() { stdout } else { stderr });
+        }
+        Ok(ActionResult {
+            ok: true,
+            message: if period == "monthly" {
+                format!("已生成 {year}-{:02} 正式月报", month.unwrap_or(1))
+            } else {
+                format!("已生成 {year} 正式年报")
+            },
+            detail: Some(stdout),
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            get_dashboard_analytics,
+            list_reports,
+            get_report_detail,
+            generate_report_now,
             list_memory_scopes,
             list_memory_cards,
             review_memory_card,
