@@ -357,6 +357,41 @@ class LLMMemoryExtractorTests(unittest.TestCase):
         self.assertEqual(batch.candidates[0].extractor, "rule")
         self.assertEqual(batch.candidates[0].fact.value, "Python")
 
+    def test_normalize_scope_key_merges_windows_path_variants(self) -> None:
+        from continuum.memory.extraction import LLMExtractorConfig, LLMMemoryExtractor, normalize_scope_key
+
+        self.assertEqual(normalize_scope_key(r"project:D:\Continuum"), normalize_scope_key("project:d:/Continuum/"))
+        self.assertEqual(normalize_scope_key(r"project:d:\Continuum"), normalize_scope_key("project:D:/continuum"))
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                reply = json.dumps(
+                    {
+                        "candidates": [
+                            {"evidence_id": "ev-1", "content": "回答尽量简单", "subject": "user", "predicate": "style", "value": "simple", "kind": "preference", "confidence": 0.9},
+                            {"evidence_id": "ev-2", "content": "回答尽量简单", "subject": "user", "predicate": "style", "value": "simple", "kind": "preference", "confidence": 0.9},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+                return json.dumps({"choices": [{"message": {"content": reply}}]}).encode("utf-8")
+
+        extractor = LLMMemoryExtractor(LLMExtractorConfig(base_url="http://127.0.0.1:9999/v1", model="test-model"))
+        messages = [
+            {"evidence_id": "ev-1", "current_version": 1, "scope": r"project:D:\Continuum", "role": "user", "content": "回答尽量简单"},
+            {"evidence_id": "ev-2", "current_version": 1, "scope": "project:d:/Continuum", "role": "user", "content": "回答尽量简单"},
+        ]
+        with patch("urllib.request.urlopen", return_value=Response()):
+            batch = extractor.extract_batch(messages)
+        self.assertEqual(len(batch.candidates), 1)
+        self.assertEqual(batch.candidates[0].scope, r"project:D:\Continuum")
+
 
 if __name__ == "__main__":
     unittest.main()

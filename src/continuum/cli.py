@@ -394,6 +394,7 @@ def _run_memory_extract(store: MemoryStore | None, arguments: argparse.Namespace
         LLMExtractorConfig,
         LLMMemoryExtractor,
         RuleMemoryExtractor,
+        normalize_scope_key,
         resolve_default_codex_command,
     )
 
@@ -438,7 +439,7 @@ def _run_memory_extract(store: MemoryStore | None, arguments: argparse.Namespace
         if batch_result.fallback_reason:
             fallback_reasons.append(batch_result.fallback_reason)
         for cand in batch_result.candidates:
-            key = (cand.evidence_id, cand.fact.subject.lower(), cand.fact.predicate.lower(), cand.fact.value.lower())
+            key = (normalize_scope_key(cand.scope), cand.fact.subject.lower(), cand.fact.predicate.lower(), cand.fact.value.lower())
             if key in seen_batch_keys:
                 continue
             seen_batch_keys.add(key)
