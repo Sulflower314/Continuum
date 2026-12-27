@@ -441,10 +441,27 @@ impl MemoryStore {
             }
             ReviewAction::Retract => {
                 tx.execute(
-                    "INSERT OR REPLACE INTO memory_tombstones (target_type, target_key, scope, reason, created_at)
+                    "INSERT OR IGNORE INTO memory_tombstones (target_type, target_key, scope, reason, created_at)
                      VALUES ('fingerprint', ?1, ?2, ?3, ?4)",
                     params![fingerprint, scope, reason, now],
                 )?;
+                let mut ev_ids: Vec<String> = Vec::new();
+                {
+                    let mut ev_stmt = tx.prepare(
+                        "SELECT DISTINCT evidence_id FROM memory_evidence WHERE memory_id = ?1",
+                    )?;
+                    let rows = ev_stmt.query_map(params![memory_id], |r| r.get::<_, String>(0))?;
+                    for row in rows {
+                        ev_ids.push(row?);
+                    }
+                }
+                for ev_id in ev_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO memory_tombstones (target_type, target_key, scope, reason, created_at)
+                         VALUES ('evidence', ?1, ?2, ?3, ?4)",
+                        params![ev_id, scope, reason, now],
+                    )?;
+                }
                 let job_id = format!("sync-{}", Uuid::new_v4().simple());
                 tx.execute(
                     "INSERT INTO memory_sync_jobs (job_id, memory_id, revision, action, status, backend, created_at)
@@ -456,11 +473,85 @@ impl MemoryStore {
         }
 
         tx.commit()?;
-        let cards = self.list_cards(None, None, 500)?;
-        cards
-            .into_iter()
-            .find(|c| c.memory_id == memory_id)
+        self.get_card(memory_id)?
             .with_context(|| format!("审核后读取记忆失败: {memory_id}"))
+    }
+
+    pub fn get_card(&self, memory_id: &str) -> Result<Option<MemoryCard>> {
+        if !self.memory_db.exists() {
+            return Ok(None);
+        }
+        let conn = self.open_rw()?;
+        let mut stmt = conn.prepare(
+            "SELECT memory_id, content, subject, predicate, value, kind, scope, sensitivity,
+                    confidence, valid_from, valid_to, status, revision, hindsight_ref,
+                    created_at, updated_at
+             FROM memories WHERE memory_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![memory_id], |row| {
+            Ok(MemoryCard {
+                memory_id: row.get(0)?,
+                content: row.get(1)?,
+                subject: row.get(2)?,
+                predicate: row.get(3)?,
+                value: row.get(4)?,
+                kind: row.get(5)?,
+                scope: row.get(6)?,
+                sensitivity: row.get(7)?,
+                confidence: row.get(8)?,
+                valid_from: row.get(9)?,
+                valid_to: row.get(10)?,
+                status: row.get(11)?,
+                revision: row.get(12)?,
+                hindsight_ref: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+                evidence: Vec::new(),
+                graph_snapshot: None,
+            })
+        })?;
+        let Some(mut card) = rows.next().transpose()? else {
+            return Ok(None);
+        };
+        let cards_slice = [card.clone()];
+        let ev_lookup = self.load_evidence_texts(&cards_slice)?;
+        let mut ev_stmt = conn.prepare(
+            "SELECT evidence_id, evidence_version FROM memory_evidence WHERE memory_id = ?1 ORDER BY evidence_id",
+        )?;
+        let ev_rows = ev_stmt.query_map(params![card.memory_id], |r| {
+            let ev_id: String = r.get(0)?;
+            let ver: i64 = r.get(1)?;
+            let (source, event_time, content) = ev_lookup
+                .get(&(ev_id.clone(), ver))
+                .cloned()
+                .unwrap_or((None, None, None));
+            Ok(EvidenceSnippet {
+                evidence_id: ev_id,
+                version: ver,
+                source,
+                event_time,
+                content,
+            })
+        })?;
+        for ev in ev_rows {
+            card.evidence.push(ev?);
+        }
+        let mut snap_stmt = conn.prepare(
+            "SELECT entities_json, related_memory_ids_json, insight, updated_at FROM graph_snapshots WHERE memory_id = ?1",
+        )?;
+        let mut snap_rows = snap_stmt.query_map(params![card.memory_id], |r| {
+            let ent_raw: String = r.get(0)?;
+            let rel_raw: String = r.get(1)?;
+            Ok(GraphSnapshot {
+                memory_id: card.memory_id.clone(),
+                entities: serde_json::from_str(&ent_raw).unwrap_or_default(),
+                related_memory_ids: serde_json::from_str(&rel_raw).unwrap_or_default(),
+                insight: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        card.graph_snapshot = snap_rows.next().transpose()?;
+        Ok(Some(card))
     }
 
     /// 写入或更新本地图谱快照（Hindsight A 临时运行完成后调用，A 关闭后离线可读）。
