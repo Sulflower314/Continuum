@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use ctm_core::{
-    AnalyticsEngine, ContinuumPaths, ControlPanelConfig, DashboardAnalytics, GraphSnapshot,
-    MemoryCard, MemoryStats, MemoryStore, ReportDetail, ReportListItem, ReportReader,
-    ReviewAction, TaskItem, TaskStore,
+    AnalyticsDb, AnalyticsEngine, AnalyticsEnvelope, ContinuumPaths, ControlPanelConfig,
+    DashboardAnalytics, DashboardFilter, DashboardPayload, GraphSnapshot, KeywordEvidenceHit,
+    MemoryCard, MemoryStats, MemoryStore, ProjectSummary, RefreshStats, ReportDetail, ReportListItem,
+    ReportReader, ReviewAction, TaskItem, TaskStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -672,6 +673,56 @@ fn run_graph_now_inner() -> Result<ActionResult, String> {
 }
 
 #[tauri::command]
+async fn list_projects() -> Result<Vec<ProjectSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        AnalyticsDb::new(&paths).list_projects().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn get_dashboard_snapshot(
+    filter: DashboardFilter,
+) -> Result<AnalyticsEnvelope<DashboardPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        AnalyticsDb::new(&paths)
+            .query_dashboard(&filter)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn search_keyword_evidence(
+    keyword: String,
+    filter: DashboardFilter,
+    limit: Option<usize>,
+) -> Result<Vec<KeywordEvidenceHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        AnalyticsDb::new(&paths)
+            .search_keyword_evidence(&keyword, &filter, limit.unwrap_or(50))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn refresh_analytics_now() -> Result<RefreshStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        AnalyticsDb::new(&paths).refresh().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
 async fn get_dashboard_analytics(range: Option<String>) -> Result<DashboardAnalytics, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let paths = ContinuumPaths::discover();
@@ -771,6 +822,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_overview,
             get_dashboard_analytics,
+            list_projects,
+            get_dashboard_snapshot,
+            search_keyword_evidence,
+            refresh_analytics_now,
             list_reports,
             get_report_detail,
             generate_report_now,
