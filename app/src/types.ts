@@ -53,6 +53,8 @@ export interface ContinuumPaths {
   tasks_db: string;
   memory_db: string;
   timeline_db: string;
+  analytics_db?: string;
+  cc_switch_db?: string | null;
   sync_config: string;
   control_config: string;
 }
@@ -120,3 +122,190 @@ export interface ReviewRequest {
 }
 
 export type CardFilterStatus = "review_queue" | "approved" | "rejected";
+
+export type DateRangeKey = "7d" | "30d" | "90d" | "year" | "all";
+export type ReportPeriod = "daily" | "monthly" | "annual";
+
+export interface DashboardFilter {
+  project_id: string | null;
+  range: DateRangeKey;
+  sources: string[];
+  activity_role: "user" | "all";
+}
+
+export interface ProjectSummary {
+  project_id: string;
+  label: string;
+  messages: number;
+  sessions: number;
+  last_active: string | null;
+}
+
+export interface DailyActivity {
+  date: string;
+  messages: number;
+  user_messages: number;
+  assistant_messages: number;
+  sessions: number;
+  input_tokens: number;
+  output_tokens: number;
+  level: number;
+}
+
+export interface SourceUsage {
+  source: string;
+  label: string;
+  messages: number;
+  user_messages: number;
+  sessions: number;
+  input_tokens: number;
+  output_tokens: number;
+  share_percent: number;
+}
+
+export interface HourBucket {
+  hour: number;
+  messages: number;
+  user_messages: number;
+}
+
+export interface WeekdayBucket {
+  weekday: number;
+  label: string;
+  messages: number;
+  user_messages: number;
+}
+
+export interface KeywordItem {
+  word: string;
+  count: number;
+  weight: number;
+}
+
+export interface ModelUsageItem {
+  model: string;
+  provider_id: string;
+  app_type: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_usd: number;
+  avg_latency_ms: number;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  exact_tokens: number;
+  exact_cost_usd: number;
+  exact_requests: number;
+  estimated_tokens: number;
+}
+
+export interface UsageBreakdown {
+  cc_switch_available: boolean;
+  exact_requests: number;
+  exact_input_tokens: number;
+  exact_output_tokens: number;
+  exact_cache_read_tokens: number;
+  exact_cache_creation_tokens: number;
+  exact_total_tokens: number;
+  exact_cost_usd: number;
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_total_tokens: number;
+  estimation_note: string;
+  dedup_warnings: string[];
+  by_model: ModelUsageItem[];
+  daily_usage: DailyUsagePoint[];
+}
+
+export interface RhythmInsight {
+  peak_hour: number | null;
+  late_night_messages: number;
+  late_night_ratio: number;
+  focus_sessions_count: number;
+  avg_focus_minutes: number;
+  baseline_ready: boolean;
+  insight_text: string;
+}
+
+export interface KeywordEvidenceHit {
+  evidence_id: string;
+  source: string;
+  source_label: string;
+  project_id: string;
+  event_time: string | null;
+  role: string;
+  snippet: string;
+  full_content: string;
+}
+
+export interface ReportListItem {
+  period: ReportPeriod;
+  key: string;
+  label: string;
+  messages: number;
+  sessions: number;
+  total_tokens: number;
+  has_saved_report: boolean;
+  latest_version: number | null;
+  generated_at: string | null;
+}
+
+export interface ReportHighlight {
+  title: string;
+  summary: string;
+  source: string;
+  workspace: string;
+  time: string | null;
+  message_count: number;
+}
+
+export interface ReportDetail {
+  period: ReportPeriod;
+  key: string;
+  label: string;
+  messages: number;
+  user_messages: number;
+  assistant_messages: number;
+  sessions: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  sources: [string, number][];
+  workspaces: [string, number][];
+  highlights: ReportHighlight[];
+  saved_version: number | null;
+  saved_generated_at: string | null;
+  saved_markdown: string | null;
+}
+
+export interface DashboardPayload {
+  range: string;
+  project_id: string | null;
+  total_messages: number;
+  user_messages: number;
+  assistant_messages: number;
+  total_sessions: number;
+  active_days: number;
+  top_source: string | null;
+  daily: DailyActivity[];
+  sources: SourceUsage[];
+  hourly: HourBucket[];
+  weekdays: WeekdayBucket[];
+  keywords: KeywordItem[];
+  usage: UsageBreakdown;
+  rhythm: RhythmInsight;
+  latest_daily_report: ReportDetail | null;
+  latest_monthly_report: ReportDetail | null;
+}
+
+export interface AnalyticsEnvelope<T> {
+  data: T;
+  generated_at: string;
+  coverage: "complete" | "partial" | "unknown";
+  stale: boolean;
+  warnings: string[];
+}

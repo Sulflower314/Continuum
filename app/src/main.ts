@@ -3,14 +3,18 @@ import * as api from "./api";
 import { esc } from "./dom";
 import { ICON_MOON, ICON_SUN, currentTheme, initTheme, toggleTheme } from "./theme";
 import { errorMessage, toast } from "./toast";
-import type { OverviewPayload } from "./types";
+import type { OverviewPayload, ReportPeriod } from "./types";
 import { mountControl } from "./views/control";
+import { mountDashboard } from "./views/dashboard";
+import { mountReports } from "./views/reports";
 import { mountReview } from "./views/review";
 import { mountTasks } from "./views/tasks";
 
-type Tab = "review" | "tasks" | "control";
+type Tab = "dashboard" | "reports" | "review" | "tasks" | "control";
 
 const TABS: { key: Tab; label: string }[] = [
+  { key: "dashboard", label: "数据看板" },
+  { key: "reports", label: "报告中心" },
   { key: "review", label: "卡片审核" },
   { key: "tasks", label: "任务看板" },
   { key: "control", label: "控制面板" },
@@ -19,7 +23,7 @@ const TABS: { key: Tab; label: string }[] = [
 const app = document.getElementById("app");
 if (!app) throw new Error("缺少 #app 挂载点");
 
-let activeTab: Tab = "review";
+let activeTab: Tab = "dashboard";
 let unmount: (() => void) | null = null;
 let overview: OverviewPayload | null = null;
 
@@ -84,7 +88,7 @@ async function refreshOverview(): Promise<void> {
   }
 }
 
-function switchTab(tab: Tab): void {
+function switchTab(tab: Tab, reportTarget?: { period: ReportPeriod; key: string }): void {
   activeTab = tab;
   renderNav();
   if (unmount) {
@@ -96,11 +100,17 @@ function switchTab(tab: Tab): void {
   container.className = "view-container";
   viewHost.appendChild(container);
   unmount =
-    tab === "review"
-      ? mountReview(container, { refreshOverview: () => void refreshOverview() })
-      : tab === "tasks"
-        ? mountTasks(container)
-        : mountControl(container);
+    tab === "dashboard"
+      ? mountDashboard(container, {
+          openReport: (period, key) => switchTab("reports", { period, key }),
+        })
+      : tab === "reports"
+        ? mountReports(container, reportTarget)
+        : tab === "review"
+          ? mountReview(container, { refreshOverview: () => void refreshOverview() })
+          : tab === "tasks"
+            ? mountTasks(container)
+            : mountControl(container);
 }
 
 app.addEventListener("click", (event) => {
@@ -120,5 +130,5 @@ app.addEventListener("click", (event) => {
 initTheme();
 renderThemeButton();
 renderNav();
-switchTab("review");
+switchTab("dashboard");
 void refreshOverview();
