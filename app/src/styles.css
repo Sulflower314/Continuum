@@ -1355,31 +1355,184 @@ textarea {
   font-size: 13px;
 }
 
-/* 热力图 */
-.heat-grid {
+/* GitHub 风格日历热力图（7 行 × 26 周，固定精致小方格） */
+.cal-wrap {
+  overflow-x: auto;
+  padding: 4px 0 2px;
+}
+
+.cal-months {
+  display: flex;
+  align-items: center;
+  margin-bottom: 5px;
+}
+
+.cal-dow-spacer {
+  width: 20px;
+  flex-shrink: 0;
+}
+
+.cal-months-row {
   display: grid;
-  grid-template-columns: repeat(16, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(26, 13px);
+  gap: 4px;
 }
 
-.heat-cell {
-  aspect-ratio: 1;
-  border-radius: 4px;
-  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  cursor: pointer;
+.cal-month {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cal-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.cal-dows {
+  display: grid;
+  grid-template-rows: repeat(7, 13px);
+  gap: 4px;
+  width: 14px;
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--muted);
+  text-align: right;
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(26, 13px);
+  gap: 4px;
+}
+
+.cal-col {
+  display: grid;
+  grid-template-rows: repeat(7, 13px);
+  gap: 4px;
+}
+
+.cal-cell {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   padding: 0;
+  display: block;
 }
 
-.heat-cell:hover {
+button.cal-cell {
+  cursor: pointer;
+}
+
+button.cal-cell:hover {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
+.cal-future {
+  background: transparent;
+  border-color: transparent;
+}
+
 .lvl-0 { background: var(--bg-soft); }
-.lvl-1 { background: color-mix(in srgb, var(--accent) 24%, var(--bg-soft)); }
-.lvl-2 { background: color-mix(in srgb, var(--accent) 48%, var(--bg-soft)); }
-.lvl-3 { background: color-mix(in srgb, var(--accent) 74%, var(--bg-soft)); }
+.lvl-1 { background: color-mix(in srgb, var(--accent) 26%, var(--bg-soft)); }
+.lvl-2 { background: color-mix(in srgb, var(--accent) 50%, var(--bg-soft)); }
+.lvl-3 { background: color-mix(in srgb, var(--accent) 76%, var(--bg-soft)); }
 .lvl-4 { background: var(--accent); }
+
+/* 精致带刻度与网格线的 Tokens 趋势细柱图 */
+.trend-chart-box {
+  display: flex;
+  gap: 10px;
+  height: 148px;
+  padding-top: 6px;
+}
+
+.trend-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-bottom: 18px;
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: right;
+  min-width: 44px;
+  flex-shrink: 0;
+}
+
+.trend-plot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.trend-gridlines {
+  position: absolute;
+  inset: 0 0 18px 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.trend-gridlines i {
+  display: block;
+  height: 1px;
+  border-top: 1px dashed var(--border);
+}
+
+.trend-bars {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.trend-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.trend-bar-wrap {
+  flex: 1;
+  width: 100%;
+  max-width: 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  border-radius: 4px 4px 2px 2px;
+  overflow: hidden;
+}
+
+.trend-col:hover .trend-bar-wrap {
+  filter: brightness(1.12);
+}
+
+.trend-seg {
+  width: 100%;
+  transition: height 0.2s ease;
+}
+
+.trend-x {
+  height: 13px;
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
 
 .heat-legend,
 .chart-legend {

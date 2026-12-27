@@ -159,18 +159,78 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
     if (daily.length === 0) {
       return '<div class="dash-empty">当前筛选范围内暂无活跃记录</div>';
     }
-    const items = daily.slice(-112); // 最多展示近 16 周
-    const cells = items
-      .map((d) => {
-        const totalTok = d.input_tokens + d.output_tokens;
-        const tip = `${d.date} · ${d.messages} 条消息 · ${d.sessions} 会话 · 约 ${fmtNum(totalTok)} tokens（点击看日报）`;
-        return `<button class="heat-cell lvl-${d.level}" data-open-report="daily" data-report-key="${esc(d.date)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
-      })
-      .join("");
+    const byDate = new Map(daily.map((d) => [d.date, d]));
+    const latestStr = daily[daily.length - 1].date;
+    const endDate = new Date(`${latestStr}T12:00:00`);
+    // 展示最近 26 周（约半年）的真实日历，周一为每周第一行
+    const endDow = (endDate.getDay() + 6) % 7; // 0=周一 .. 6=周日
+    const totalWeeks = 26;
+    const startDate = new Date(endDate);
+    startDate.setDate(endDate.getDate() - endDow - (totalWeeks - 1) * 7);
+
+    // 用平方根缩放分档，防止单日极值把其他所有天压成同一种颜色
+    const positiveVals = daily.map((d) => d.messages).filter((m) => m > 0);
+    const maxSqrt = Math.sqrt(Math.max(1, ...positiveVals));
+    const calcLevel = (msgs: number): number => {
+      if (msgs <= 0) return 0;
+      const ratio = Math.sqrt(msgs) / maxSqrt;
+      if (ratio >= 0.8) return 4;
+      if (ratio >= 0.56) return 3;
+      if (ratio >= 0.34) return 2;
+      return 1;
+    };
+
+    const monthLabels: string[] = [];
+    let lastMonth = -1;
+    const colsHtml: string[] = [];
+
+    for (let w = 0; w < totalWeeks; w++) {
+      let colCells = "";
+      let monthText = "";
+      for (let r = 0; r < 7; r++) {
+        const cur = new Date(startDate);
+        cur.setDate(startDate.getDate() + w * 7 + r);
+        const y = cur.getFullYear();
+        const m = cur.getMonth() + 1;
+        const day = cur.getDate();
+        const iso = `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+        if (r === 0 && m !== lastMonth) {
+          monthText = `${m}月`;
+          lastMonth = m;
+        }
+        if (cur > endDate) {
+          colCells += '<span class="cal-cell cal-future"></span>';
+          continue;
+        }
+        const rec = byDate.get(iso);
+        const msgs = rec?.messages ?? 0;
+        const lvl = calcLevel(msgs);
+        const tip = rec
+          ? `${iso} · ${rec.messages} 条消息 · ${rec.sessions} 会话（点击看日报）`
+          : `${iso} · 无互动记录`;
+        colCells += rec
+          ? `<button class="cal-cell lvl-${lvl}" data-open-report="daily" data-report-key="${esc(iso)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`
+          : `<span class="cal-cell lvl-0" title="${esc(tip)}"></span>`;
+      }
+      monthLabels.push(`<span class="cal-month">${monthText}</span>`);
+      colsHtml.push(`<div class="cal-col">${colCells}</div>`);
+    }
+
     return `
-      <div class="heat-grid">${cells}</div>
+      <div class="cal-wrap">
+        <div class="cal-months">
+          <span class="cal-dow-spacer"></span>
+          <div class="cal-months-row">${monthLabels.join("")}</div>
+        </div>
+        <div class="cal-body">
+          <div class="cal-dows">
+            <span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
+          </div>
+          <div class="cal-grid">${colsHtml.join("")}</div>
+        </div>
+      </div>
       <div class="heat-legend">
-        <span>点击任意方格直达当日日报</span>
+        <span>近 26 周日历 · 点击有记录的方格直达当日日报</span>
         <div class="heat-scale">
           <span>低</span>
           <i class="heat-swatch lvl-0"></i>
@@ -189,24 +249,38 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
     }
     const recent = points.slice(-21);
     const maxTotal = Math.max(1, ...recent.map((p) => p.exact_tokens + p.estimated_tokens));
+    const midTotal = Math.round(maxTotal / 2);
+
     const bars = recent
-      .map((p) => {
-        const exactH = Math.round((p.exact_tokens / maxTotal) * 100);
-        const estH = Math.round((p.estimated_tokens / maxTotal) * 100);
-        const dayLabel = p.date.slice(5);
+      .map((p, idx) => {
+        const exactPct = (p.exact_tokens / maxTotal) * 100;
+        const estPct = (p.estimated_tokens / maxTotal) * 100;
+        const showLabel = idx === 0 || idx === recent.length - 1 || idx % 4 === 0;
+        const dayLabel = showLabel ? p.date.slice(5) : "";
         const tip = `${p.date} · 精确 ${fmtNum(p.exact_tokens)} (${fmtUsd(p.exact_cost_usd)}) · 估算 ${fmtNum(p.estimated_tokens)}`;
         return `
-          <div class="bar-col" title="${esc(tip)}" data-open-report="daily" data-report-key="${esc(p.date)}">
-            <div class="bar-track">
-              <div class="bar-seg bar-est" style="height:${estH}%"></div>
-              <div class="bar-seg bar-exact" style="height:${exactH}%"></div>
+          <div class="trend-col" title="${esc(tip)}" data-open-report="daily" data-report-key="${esc(p.date)}">
+            <div class="trend-bar-wrap">
+              ${p.estimated_tokens > 0 ? `<div class="trend-seg bar-est" style="height:${Math.max(1.5, estPct).toFixed(1)}%"></div>` : ""}
+              ${p.exact_tokens > 0 ? `<div class="trend-seg bar-exact" style="height:${Math.max(1.5, exactPct).toFixed(1)}%"></div>` : ""}
             </div>
-            <span class="bar-x">${esc(dayLabel)}</span>
+            <span class="trend-x tnum">${esc(dayLabel)}</span>
           </div>`;
       })
       .join("");
+
     return `
-      <div class="bar-chart">${bars}</div>
+      <div class="trend-chart-box">
+        <div class="trend-y-axis tnum">
+          <span>${fmtNum(maxTotal)}</span>
+          <span>${fmtNum(midTotal)}</span>
+          <span>0</span>
+        </div>
+        <div class="trend-plot">
+          <div class="trend-gridlines" aria-hidden="true"><i></i><i></i><i></i></div>
+          <div class="trend-bars">${bars}</div>
+        </div>
+      </div>
       <div class="chart-legend">
         <span><i class="dot dot-exact"></i>CC Switch 精确统计</span>
         <span><i class="dot dot-est"></i>未代理平台文本估算</span>
