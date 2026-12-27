@@ -28,6 +28,7 @@ const RANGES: { key: DateRangeKey; label: string }[] = [
 ];
 
 function fmtNum(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString("zh-CN");
@@ -247,7 +248,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
           <div class="weekday-row">
             <span class="wd-label">${esc(w.label)}</span>
             <div class="wd-track"><div class="wd-fill" style="width:${pct}%"></div></div>
-            <span class="wd-val num">${w.user_messages}</span>
+            <span class="wd-val tnum">${w.user_messages}</span>
           </div>`;
       })
       .join("")}</div>`;
@@ -268,7 +269,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
                   <div class="hit-meta">
                     <span class="chip chip-mini">${esc(h.source_label)}</span>
                     <span class="muted">${esc(h.project_id)}</span>
-                    <span class="muted num">${esc(formatTime(h.event_time))}</span>
+                    <span class="muted tnum">${esc(formatTime(h.event_time))}</span>
                   </div>
                   <p class="hit-text">${esc(text)}</p>
                   ${
@@ -326,14 +327,14 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
 
       const tokenCardBody = state.combinedTokens
         ? `
-          <div class="kpi-value num">${fmtNum(u.exact_total_tokens + u.estimated_total_tokens)}</div>
+          <div class="kpi-value tnum">${fmtNum(u.exact_total_tokens + u.estimated_total_tokens)}</div>
           <div class="kpi-sub">综合估算（精确 ${fmtNum(u.exact_total_tokens)} + 估算 ${fmtNum(u.estimated_total_tokens)}）</div>`
         : u.cc_switch_available
           ? `
-          <div class="kpi-value num">${fmtNum(u.exact_total_tokens)} <span class="kpi-unit">精确</span></div>
-          <div class="kpi-sub num">估算费用 ${fmtUsd(u.exact_cost_usd)} · 缓存命中 ${fmtNum(u.exact_cache_read_tokens)} · 未代理平台约 ${fmtNum(u.estimated_total_tokens)}</div>`
+          <div class="kpi-value tnum">${fmtNum(u.exact_total_tokens)} <span class="kpi-unit">精确</span></div>
+          <div class="kpi-sub tnum">估算费用 ${fmtUsd(u.exact_cost_usd)} · 缓存命中 ${fmtNum(u.exact_cache_read_tokens)} · 未代理平台约 ${fmtNum(u.estimated_total_tokens)}</div>`
           : `
-          <div class="kpi-value num">${fmtNum(u.estimated_total_tokens)} <span class="kpi-unit">估算</span></div>
+          <div class="kpi-value tnum">${fmtNum(u.estimated_total_tokens)} <span class="kpi-unit">估算</span></div>
           <div class="kpi-sub">${esc(u.estimation_note)}</div>`;
 
       const digestBanner =
@@ -345,10 +346,10 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
               ? `<div class="digest-card" data-open-report="daily" data-report-key="${esc(d.latest_daily_report.key)}">
                   <div class="digest-head">
                     <span class="chip chip-mini">最新日报</span>
-                    <span class="muted num">${esc(d.latest_daily_report.key)}</span>
+                    <span class="muted tnum">${esc(d.latest_daily_report.key)}</span>
                   </div>
                   <div class="digest-title">${esc(d.latest_daily_report.highlights[0]?.title ?? d.latest_daily_report.label)}</div>
-                  <div class="digest-meta num">${d.latest_daily_report.messages} 条消息 · ${d.latest_daily_report.sessions} 会话 · 点击查看完整日报 →</div>
+                  <div class="digest-meta tnum">${d.latest_daily_report.messages} 条消息 · ${d.latest_daily_report.sessions} 会话 · 点击查看完整日报 →</div>
                 </div>`
               : ""
           }
@@ -357,10 +358,10 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
               ? `<div class="digest-card" data-open-report="monthly" data-report-key="${esc(d.latest_monthly_report.key)}">
                   <div class="digest-head">
                     <span class="chip chip-mini">本月复盘</span>
-                    <span class="muted num">${esc(d.latest_monthly_report.key)}${d.latest_monthly_report.saved_version ? ` · v${d.latest_monthly_report.saved_version}` : ""}</span>
+                    <span class="muted tnum">${esc(d.latest_monthly_report.key)}${d.latest_monthly_report.saved_version ? ` · v${d.latest_monthly_report.saved_version}` : ""}</span>
                   </div>
                   <div class="digest-title">${esc(d.latest_monthly_report.label)}（${d.latest_monthly_report.messages} 条互动）</div>
-                  <div class="digest-meta num">${d.latest_monthly_report.sessions} 会话 · 约 ${fmtNum(d.latest_monthly_report.total_tokens)} tokens · 点击打开报告中心 →</div>
+                  <div class="digest-meta tnum">${d.latest_monthly_report.sessions} 会话 · 约 ${fmtNum(d.latest_monthly_report.total_tokens)} tokens · 点击打开报告中心 →</div>
                 </div>`
               : ""
           }
@@ -376,7 +377,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
             <div class="source-row">
               <div class="source-top">
                 <span class="source-name">${esc(s.label)}</span>
-                <span class="muted num">${s.messages} 条 · ${s.sessions} 会话 · <b>${s.share_percent}%</b></span>
+                <span class="muted tnum">${s.messages} 条 · ${s.sessions} 会话 · <b>${s.share_percent}%</b></span>
               </div>
               <div class="source-track"><div class="source-fill" style="width:${Math.max(2, s.share_percent)}%"></div></div>
             </div>`,
@@ -406,11 +407,11 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
                   (m) => `
                 <tr>
                   <td><span class="model-name">${esc(m.model)}</span><span class="muted mini-sub">${esc(m.app_type)}</span></td>
-                  <td class="num">${m.requests}</td>
-                  <td class="num">${fmtNum(m.input_tokens)} / ${fmtNum(m.output_tokens)}</td>
-                  <td class="num">${fmtNum(m.cache_read_tokens)}</td>
-                  <td class="num">${fmtUsd(m.cost_usd)}</td>
-                  <td class="num">${m.avg_latency_ms} ms</td>
+                  <td class="tnum">${m.requests}</td>
+                  <td class="tnum">${fmtNum(m.input_tokens)} / ${fmtNum(m.output_tokens)}</td>
+                  <td class="tnum">${fmtNum(m.cache_read_tokens)}</td>
+                  <td class="tnum">${fmtUsd(m.cost_usd)}</td>
+                  <td class="tnum">${m.avg_latency_ms} ms</td>
                 </tr>`,
                 )
                 .join("")}
@@ -425,7 +426,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
               .map((kw) => {
                 const size = (12 + kw.weight * 14).toFixed(1);
                 const alpha = (0.58 + kw.weight * 0.42).toFixed(2);
-                return `<button class="word-tag" style="font-size:${size}px;opacity:${alpha}" data-keyword="${esc(kw.word)}" title="出现 ${kw.count} 次，点击反查原话">${esc(kw.word)}<sup class="num">${kw.count}</sup></button>`;
+                return `<button class="word-tag" style="font-size:${size}px;opacity:${alpha}" data-keyword="${esc(kw.word)}" title="出现 ${kw.count} 次，点击反查原话">${esc(kw.word)}<sup class="tnum">${kw.count}</sup></button>`;
               })
               .join("")}</div>`;
 
@@ -435,8 +436,8 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
         <section class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">对话总量</div>
-            <div class="kpi-value num">${fmtNum(d.total_messages)}</div>
-            <div class="kpi-sub num">${d.total_sessions} 会话 · ${d.active_days} 活跃日（你发 ${fmtNum(d.user_messages)}）</div>
+            <div class="kpi-value tnum">${fmtNum(d.total_messages)}</div>
+            <div class="kpi-sub tnum">${d.total_sessions} 会话 · ${d.active_days} 活跃日（你发 ${fmtNum(d.user_messages)}）</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-head-row">
@@ -452,12 +453,12 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
           <div class="kpi-card">
             <div class="kpi-label">主力 AI 助手</div>
             <div class="kpi-value">${esc(d.top_source ?? "—")}</div>
-            <div class="kpi-sub num">${d.sources[0] ? `占比 ${d.sources[0].share_percent}% · ${d.sources.length} 个平台活跃` : "暂无来源记录"}</div>
+            <div class="kpi-sub tnum">${d.sources[0] ? `占比 ${d.sources[0].share_percent}% · ${d.sources.length} 个平台活跃` : "暂无来源记录"}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">专注与作息峰值</div>
-            <div class="kpi-value num">${d.rhythm.peak_hour !== null ? `${String(d.rhythm.peak_hour).padStart(2, "0")}:00` : "—"}</div>
-            <div class="kpi-sub num">${d.rhythm.focus_sessions_count} 段专注（均 ${d.rhythm.avg_focus_minutes.toFixed(1)} 分钟）· 深夜 ${d.rhythm.late_night_ratio.toFixed(1)}%</div>
+            <div class="kpi-value tnum">${d.rhythm.peak_hour !== null ? `${String(d.rhythm.peak_hour).padStart(2, "0")}:00` : "—"}</div>
+            <div class="kpi-sub tnum">${d.rhythm.focus_sessions_count} 段专注（均 ${d.rhythm.avg_focus_minutes.toFixed(1)} 分钟）· 深夜 ${d.rhythm.late_night_ratio.toFixed(1)}%</div>
           </div>
         </section>
 
@@ -465,7 +466,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
           <div class="panel">
             <div class="panel-head">
               <h3>对话活跃度热力图</h3>
-              <span class="muted num">${d.active_days} 活跃日</span>
+              <span class="muted tnum">${d.active_days} 活跃日</span>
             </div>
             ${renderHeatmap(d.daily)}
           </div>
@@ -489,7 +490,7 @@ export function mountDashboard(root: HTMLElement, host: DashboardHost): () => vo
           <div class="panel">
             <div class="panel-head">
               <h3>按模型精确消耗（CC Switch）</h3>
-              <span class="muted num">${u.cc_switch_available ? `${u.exact_requests} 次请求` : "未检测到"}</span>
+              <span class="muted tnum">${u.cc_switch_available ? `${u.exact_requests} 次请求` : "未检测到"}</span>
             </div>
             ${modelTableHtml}
           </div>

@@ -15,6 +15,7 @@ const PERIODS: { key: ReportPeriod; label: string }[] = [
 ];
 
 function fmtNum(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString("zh-CN");
@@ -130,14 +131,14 @@ export function mountReports(root: HTMLElement, initial?: ReportsInitial): () =>
               (item) => `
           <button class="report-row${item.key === state.selectedKey ? " on" : ""}" data-key="${esc(item.key)}">
             <div class="report-row-top">
-              <span class="report-key num">${esc(item.key)}</span>
+              <span class="report-key tnum">${esc(item.key)}</span>
               ${
                 item.has_saved_report
                   ? `<span class="chip chip-mini">v${item.latest_version ?? 1}</span>`
                   : '<span class="muted mini-sub">实时</span>'
               }
             </div>
-            <div class="report-row-meta num">${item.messages} 条 · ${item.sessions} 会话 · 约 ${fmtNum(item.total_tokens)}</div>
+            <div class="report-row-meta tnum">${item.messages} 条 · ${item.sessions} 会话 · 约 ${fmtNum(item.total_tokens)}</div>
           </button>`,
             )
             .join("");
@@ -152,7 +153,7 @@ export function mountReports(root: HTMLElement, initial?: ReportsInitial): () =>
         <div class="report-detail-head">
           <div>
             <h2>${esc(d.label)}</h2>
-            <p class="muted num">
+            <p class="muted tnum">
               ${d.messages} 条消息（你发 ${d.user_messages} · AI 回 ${d.assistant_messages}）· ${d.sessions} 会话 · 估算 ${fmtNum(d.total_tokens)} tokens
               ${d.saved_version ? ` · 已存档版本 v${d.saved_version}（${esc(formatTime(d.saved_generated_at))}）` : ""}
             </p>
@@ -171,13 +172,13 @@ export function mountReports(root: HTMLElement, initial?: ReportsInitial): () =>
           <div class="sub-box">
             <h4>活跃 AI 助手</h4>
             <div class="chip-wrap">
-              ${d.sources.map(([name, cnt]) => `<span class="chip">${esc(name)} <b class="num">${cnt}</b></span>`).join("") || '<span class="muted">无</span>'}
+              ${d.sources.map(([name, cnt]) => `<span class="chip">${esc(name)} <b class="tnum">${cnt}</b></span>`).join("") || '<span class="muted">无</span>'}
             </div>
           </div>
           <div class="sub-box">
             <h4>主要工作区 / 项目</h4>
             <div class="chip-wrap">
-              ${d.workspaces.map(([ws, cnt]) => `<span class="chip">${esc(ws)} <b class="num">${cnt}</b></span>`).join("") || '<span class="muted">无</span>'}
+              ${d.workspaces.map(([ws, cnt]) => `<span class="chip">${esc(ws)} <b class="tnum">${cnt}</b></span>`).join("") || '<span class="muted">无</span>'}
             </div>
           </div>
         </div>
@@ -193,7 +194,7 @@ export function mountReports(root: HTMLElement, initial?: ReportsInitial): () =>
                 <div class="highlight-item">
                   <div class="highlight-title">${esc(h.title)}</div>
                   <div class="highlight-meta muted">
-                    <span>${esc(h.source)}</span> · <span>${esc(h.workspace)}</span> · <span class="num">${h.message_count} 条</span>${h.time ? ` · <span class="num">${esc(h.time)}</span>` : ""}
+                    <span>${esc(h.source)}</span> · <span>${esc(h.workspace)}</span> · <span class="tnum">${h.message_count} 条</span>${h.time ? ` · <span class="tnum">${esc(h.time)}</span>` : ""}
                   </div>
                 </div>`,
                   )
