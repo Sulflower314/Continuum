@@ -25,6 +25,10 @@ htmlcov/
 
 # ---- 临时虚拟环境 ----
 .venv/
+/target/
+app/node_modules/
+app/dist/
+app/src-tauri/target/
 venv/
 env/
 .venv-*/

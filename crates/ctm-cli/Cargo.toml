@@ -1,0 +1,14 @@
+[package]
+name = "ctm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ctm-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ctm-core = { path = "../ctm-core" }
+serde_json.workspace = true
