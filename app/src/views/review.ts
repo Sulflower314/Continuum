@@ -52,8 +52,7 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
 
   async function loadScopes(): Promise<void> {
     try {
-      const all = await api.listMemoryCards(null, null, 500);
-      state.scopes = Array.from(new Set(all.map((c) => c.scope))).sort();
+      state.scopes = await api.listMemoryScopes();
     } catch {
       state.scopes = [];
     }

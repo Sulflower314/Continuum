@@ -64,9 +64,20 @@ fn find_python_ctm() -> Option<(PathBuf, Vec<String>)> {
 }
 
 fn check_hindsight_health(url: &str) -> bool {
+    let (host, port) = parse_host_port(url);
+    let addr = format!("{host}:{port}");
+    let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&addr) else {
+        return false;
+    };
+    let Some(sock) = addrs.next() else {
+        return false;
+    };
+    if std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(50)).is_err() {
+        return false;
+    }
     let health_url = format!("{}/health", url.trim_end_matches('/'));
     ureq::get(&health_url)
-        .timeout(Duration::from_millis(800))
+        .timeout(Duration::from_millis(500))
         .call()
         .is_ok()
 }
@@ -154,77 +165,107 @@ fn spawn_hindsight_temp(config: &ControlPanelConfig) -> Result<Option<Child>, St
 }
 
 #[tauri::command]
-fn get_overview() -> Result<OverviewPayload, String> {
-    let paths = ContinuumPaths::discover();
-    let mem_store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db.clone()));
-    let task_store = TaskStore::new(&paths.tasks_db);
-    let config = ControlPanelConfig::load_or_default(&paths.control_config)
-        .map_err(|e| e.to_string())?;
-    let tasks = task_store.list_tasks(None, 200).map_err(|e| e.to_string())?;
-    let blocked_tasks_count = tasks.iter().filter(|t| t.status == "blocked").count();
-    let memory_stats = mem_store.stats().map_err(|e| e.to_string())?;
-    let hindsight_running = check_hindsight_health(&config.hindsight_url);
+async fn get_overview() -> Result<OverviewPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let mem_store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db.clone()));
+        let task_store = TaskStore::new(&paths.tasks_db);
+        let config = load_control_config_with_sync_inherit(&paths)?;
+        let tasks = task_store.list_tasks(None, 200).map_err(|e| e.to_string())?;
+        let blocked_tasks_count = tasks.iter().filter(|t| t.status == "blocked").count();
+        let memory_stats = mem_store.stats().map_err(|e| e.to_string())?;
+        let hindsight_running = check_hindsight_health(&config.hindsight_url);
 
-    Ok(OverviewPayload {
-        version: env!("CARGO_PKG_VERSION"),
-        paths,
-        memory_stats,
-        tasks_count: tasks.len(),
-        blocked_tasks_count,
-        control_config: config,
-        hindsight_running,
+        Ok(OverviewPayload {
+            version: env!("CARGO_PKG_VERSION"),
+            paths,
+            memory_stats,
+            tasks_count: tasks.len(),
+            blocked_tasks_count,
+            control_config: config,
+            hindsight_running,
+        })
     })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
 }
 
 #[tauri::command]
-fn list_memory_cards(
+async fn list_memory_scopes() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let store = MemoryStore::new(&paths.memory_db, None);
+        store.list_scopes().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
+}
+
+#[tauri::command]
+async fn list_memory_cards(
     status: Option<String>,
     scope: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<MemoryCard>, String> {
-    let paths = ContinuumPaths::discover();
-    let store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db));
-    store
-        .list_cards(status.as_deref(), scope.as_deref(), limit.unwrap_or(200))
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db));
+        store
+            .list_cards(status.as_deref(), scope.as_deref(), limit.unwrap_or(200))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
 }
 
 #[tauri::command]
-fn review_memory_card(req: ReviewRequest) -> Result<MemoryCard, String> {
-    let action = match req.action.as_str() {
-        "approve" => ReviewAction::Approve,
-        "reject" => ReviewAction::Reject,
-        "retract" => ReviewAction::Retract,
-        other => return Err(format!("不支持的审核操作: {other}")),
-    };
-    let paths = ContinuumPaths::discover();
-    let store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db));
-    store
-        .review_memory(
-            &req.memory_id,
-            action,
-            req.expected_revision,
-            "user",
-            req.reason.as_deref().unwrap_or("桌面应用卡片审核"),
-            req.edited_content.as_deref(),
-        )
-        .map_err(|e| e.to_string())
+async fn review_memory_card(req: ReviewRequest) -> Result<MemoryCard, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let action = match req.action.as_str() {
+            "approve" => ReviewAction::Approve,
+            "reject" => ReviewAction::Reject,
+            "retract" => ReviewAction::Retract,
+            other => return Err(format!("不支持的审核操作: {other}")),
+        };
+        let paths = ContinuumPaths::discover();
+        let store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db));
+        store
+            .review_memory(
+                &req.memory_id,
+                action,
+                req.expected_revision,
+                "user",
+                req.reason.as_deref().unwrap_or("桌面应用卡片审核"),
+                req.edited_content.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
 }
 
 #[tauri::command]
-fn list_tasks(status: Option<String>) -> Result<Vec<TaskItem>, String> {
-    let paths = ContinuumPaths::discover();
-    let store = TaskStore::new(&paths.tasks_db);
-    store
-        .list_tasks(status.as_deref(), 200)
-        .map_err(|e| e.to_string())
+async fn list_tasks(status: Option<String>) -> Result<Vec<TaskItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let store = TaskStore::new(&paths.tasks_db);
+        store
+            .list_tasks(status.as_deref(), 200)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
 }
 
 #[tauri::command]
-fn get_task_handoff(task_id: String) -> Result<Option<ctm_core::tasks::TaskHandoff>, String> {
-    let paths = ContinuumPaths::discover();
-    let store = TaskStore::new(&paths.tasks_db);
-    store.get_handoff(&task_id).map_err(|e| e.to_string())
+async fn get_task_handoff(task_id: String) -> Result<Option<ctm_core::tasks::TaskHandoff>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ContinuumPaths::discover();
+        let store = TaskStore::new(&paths.tasks_db);
+        store.get_handoff(&task_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行异常: {e}"))?
 }
 
 fn load_control_config_with_sync_inherit(
@@ -634,6 +675,7 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            list_memory_scopes,
             list_memory_cards,
             review_memory_card,
             list_tasks,

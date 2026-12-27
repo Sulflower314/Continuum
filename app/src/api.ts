@@ -22,6 +22,11 @@ export async function getOverview(): Promise<OverviewPayload> {
   return delay(mockOverview());
 }
 
+export async function listMemoryScopes(): Promise<string[]> {
+  if (native) return invoke<string[]>("list_memory_scopes");
+  return Array.from(new Set(mockCards.map((c) => c.scope))).sort();
+}
+
 export async function listMemoryCards(
   status: string | null,
   scope: string | null,

@@ -239,6 +239,20 @@ impl MemoryStore {
         Ok(stats)
     }
 
+    pub fn list_scopes(&self) -> Result<Vec<String>> {
+        if !self.memory_db.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open_rw()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT scope FROM memories ORDER BY scope ASC")?;
+        let mut scopes = Vec::new();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            scopes.push(row?);
+        }
+        Ok(scopes)
+    }
+
     pub fn list_cards(&self, status: Option<&str>, scope: Option<&str>, limit: usize) -> Result<Vec<MemoryCard>> {
         if !self.memory_db.exists() {
             return Ok(Vec::new());
