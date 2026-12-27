@@ -22,6 +22,12 @@ MACOS_LABEL = "io.continuum.autosync"
 CRON_MARKER = "# continuum-auto-sync"
 
 
+def _no_window_kwargs() -> dict[str, int]:
+    """Windows 下禁止子进程（如 schtasks）闪现命令行黑框。"""
+    flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return {"creationflags": flag} if flag else {}
+
+
 @dataclass(frozen=True)
 class ScheduleStatus:
     platform: str
@@ -202,6 +208,7 @@ def get_schedule_status(config: SyncConfig) -> ScheduleStatus:
             text=True,
             errors="replace",
             check=False,
+            **_no_window_kwargs(),
         )
         if proc.returncode != 0:
             return ScheduleStatus(
@@ -299,6 +306,7 @@ def install_schedule(
                 text=True,
                 errors="replace",
                 check=False,
+                **_no_window_kwargs(),
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip()
@@ -366,6 +374,7 @@ def uninstall_schedule(config: SyncConfig) -> dict[str, Any]:
             text=True,
             errors="replace",
             check=False,
+            **_no_window_kwargs(),
         )
         return {
             "platform": "Windows",
@@ -401,6 +410,7 @@ def run_schedule_now(config: SyncConfig) -> dict[str, Any]:
             text=True,
             errors="replace",
             check=False,
+            **_no_window_kwargs(),
         )
         if proc.returncode != 0:
             raise RuntimeError(f"触发 Windows 计划任务失败: {(proc.stderr or proc.stdout).strip()}")

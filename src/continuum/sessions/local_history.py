@@ -41,12 +41,15 @@ def history_glob(source: str) -> str:
 
 def _history_lines(path: Path) -> Iterator[bytes]:
     if path.suffix.casefold() == ".zstd":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        extra: dict[str, Any] = {"creationflags": flag} if flag else {}
         try:
             result = subprocess.run(
                 ["node", "-e", _ZSTD_READ, str(path)],
                 capture_output=True,
                 check=True,
                 timeout=30,
+                **extra,
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise OSError("无法读取已压缩的 DSH 会话") from error

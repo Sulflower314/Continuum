@@ -263,6 +263,19 @@ class SyncAndControlPanelTests(unittest.TestCase):
         third = import_session_files("codebuddy", self.archive_dir, self.evidence_db, roots=[chat_file])
         self.assertEqual(third.messages_imported, 1)
 
+    def test_windows_scheduler_hides_console_window(self) -> None:
+        from continuum.sync import scheduler
+
+        config = load_sync_config(self.data_dir)
+        fake_proc = type("Proc", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+        with patch("continuum.sync.scheduler.platform.system", return_value="Windows"):
+            with patch("continuum.sync.scheduler.subprocess.run", return_value=fake_proc) as mocked_run:
+                scheduler.get_schedule_status(config)
+        mocked_run.assert_called_once()
+        flag = getattr(scheduler.subprocess, "CREATE_NO_WINDOW", 0)
+        if flag:
+            self.assertEqual(mocked_run.call_args.kwargs.get("creationflags"), flag)
+
 
 if __name__ == "__main__":
     unittest.main()

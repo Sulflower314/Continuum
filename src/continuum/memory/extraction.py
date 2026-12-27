@@ -306,6 +306,8 @@ def _invoke_openai_compatible(*, base_url: str, model: str, api_key: str | None,
 
 
 def _invoke_external_command(command: str, prompt: str, *, timeout: float) -> str:
+    flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    extra: dict[str, Any] = {"creationflags": flag} if flag else {}
     with tempfile.TemporaryDirectory(prefix="continuum-extract-") as isolated_dir:
         try:
             if "{prompt_file}" in command:
@@ -324,6 +326,7 @@ def _invoke_external_command(command: str, prompt: str, *, timeout: float) -> st
                     errors="replace",
                     timeout=timeout,
                     check=False,
+                    **extra,
                 )
             else:
                 completed = subprocess.run(
@@ -336,6 +339,7 @@ def _invoke_external_command(command: str, prompt: str, *, timeout: float) -> st
                     errors="replace",
                     timeout=timeout,
                     check=False,
+                    **extra,
                 )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"外部提取命令执行超时（>{timeout:g}s）") from error

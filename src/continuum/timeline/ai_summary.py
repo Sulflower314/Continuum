@@ -451,6 +451,8 @@ def _invoke_external_command(
         env = dict(os.environ)
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        extra: dict[str, Any] = {"creationflags": flag} if flag else {}
         completed = subprocess.run(
             command,
             input=None if uses_placeholder else prompt_text,
@@ -462,6 +464,7 @@ def _invoke_external_command(
             env=env,
             timeout=timeout_seconds,
             check=False,
+            **extra,
         )
         if completed.returncode != 0:
             err_tail = (completed.stderr or completed.stdout or "").strip()[-200:]
