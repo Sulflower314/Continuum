@@ -45,6 +45,8 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
     draft: "",
   };
 
+  let loadToken = 0;
+
   const isQueue = () => state.status === "review_queue";
   const current = (): MemoryCard | null => state.cards[state.index] ?? null;
 
@@ -58,19 +60,27 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
   }
 
   async function loadCards(): Promise<void> {
+    const token = ++loadToken;
+    const status = state.status;
+    const scope = state.scope;
     state.loading = true;
     state.editing = false;
     state.index = 0;
     state.done = 0;
     render();
     try {
-      state.cards = await api.listMemoryCards(state.status, state.scope, 200);
+      const cards = await api.listMemoryCards(status, scope, 200);
+      if (token !== loadToken) return;
+      state.cards = cards;
     } catch (error) {
+      if (token !== loadToken) return;
       state.cards = [];
       toast("读取卡片失败", "error", errorMessage(error));
     } finally {
-      state.loading = false;
-      render();
+      if (token === loadToken) {
+        state.loading = false;
+        render();
+      }
     }
   }
 
@@ -94,19 +104,24 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
 
   async function review(action: "approve" | "reject", edited: string | null): Promise<void> {
     const card = current();
-    if (!card || state.busy) return;
+    if (!card || state.busy || state.loading) return;
+    const memoryId = card.memory_id;
     state.busy = true;
     render();
     try {
       await api.reviewMemoryCard({
-        memory_id: card.memory_id,
+        memory_id: memoryId,
         action,
         expected_revision: card.revision,
         reason: action === "approve" ? "桌面应用卡片审核通过" : "桌面应用卡片审核拒绝",
         edited_content: edited,
       });
-      state.cards.splice(state.index, 1);
-      if (state.index >= state.cards.length) state.index = Math.max(0, state.cards.length - 1);
+      const idx = state.cards.findIndex((c) => c.memory_id === memoryId);
+      if (idx !== -1) {
+        state.cards.splice(idx, 1);
+        if (idx < state.index && state.index > 0) state.index -= 1;
+        if (state.index >= state.cards.length) state.index = Math.max(0, state.cards.length - 1);
+      }
       state.done += 1;
       state.editing = false;
       toast(
@@ -240,7 +255,7 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
       <div class="editor">
         <textarea id="edit-content" class="editor-area" spellcheck="false">${esc(state.draft)}</textarea>
         <div class="editor-actions">
-          <button class="btn btn-primary" data-action="save-edit"${state.busy ? " disabled" : ""}>保存并通过</button>
+          <button class="btn btn-primary" data-action="save-edit"${state.busy || state.loading ? " disabled" : ""}>保存并通过</button>
           <button class="btn btn-ghost" data-action="cancel-edit"${state.busy ? " disabled" : ""}>取消</button>
           <span class="hint">Ctrl + Enter 保存 · Esc 取消</span>
         </div>
@@ -327,9 +342,9 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
     const actions = isQueue()
       ? `
       <footer class="actions">
-        <button class="btn btn-approve" data-action="approve"${state.busy || !card || state.editing ? " disabled" : ""}>通过<kbd>A</kbd></button>
-        <button class="btn btn-reject" data-action="reject"${state.busy || !card || state.editing ? " disabled" : ""}>拒绝<kbd>R</kbd></button>
-        <button class="btn btn-edit" data-action="edit"${state.busy || !card || state.editing ? " disabled" : ""}>改字再通过<kbd>E</kbd></button>
+        <button class="btn btn-approve" data-action="approve"${state.busy || state.loading || !card || state.editing ? " disabled" : ""}>通过<kbd>A</kbd></button>
+        <button class="btn btn-reject" data-action="reject"${state.busy || state.loading || !card || state.editing ? " disabled" : ""}>拒绝<kbd>R</kbd></button>
+        <button class="btn btn-edit" data-action="edit"${state.busy || state.loading || !card || state.editing ? " disabled" : ""}>改字再通过<kbd>E</kbd></button>
         <button class="btn btn-skip" data-action="skip"${state.busy || !card || state.editing || state.cards.length < 2 ? " disabled" : ""}>跳过<kbd>Space</kbd></button>
       </footer>`
       : card
@@ -444,6 +459,7 @@ export function mountReview(root: HTMLElement, host: ReviewHost): () => void {
   })();
 
   return () => {
+    loadToken += 1;
     window.removeEventListener("keydown", onKey);
   };
 }

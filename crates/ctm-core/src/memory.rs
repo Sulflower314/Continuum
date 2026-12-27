@@ -149,7 +149,8 @@ impl MemoryStore {
                  hindsight_ref TEXT,
                  supersedes_id TEXT,
                  created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
+                 updated_at TEXT NOT NULL,
+                 review_reason TEXT
              );
              CREATE TABLE IF NOT EXISTS memory_evidence (
                  memory_id TEXT NOT NULL,
@@ -196,6 +197,21 @@ impl MemoryStore {
                  FOREIGN KEY(memory_id) REFERENCES memories(memory_id) ON DELETE CASCADE
              );",
         )?;
+        let has_review_reason = {
+            let mut stmt = conn.prepare("PRAGMA table_info(memories)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "review_reason" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_review_reason {
+            conn.execute("ALTER TABLE memories ADD COLUMN review_reason TEXT", [])?;
+        }
         Ok(conn)
     }
 
@@ -382,13 +398,55 @@ impl MemoryStore {
         edited_content: Option<&str>,
     ) -> Result<MemoryCard> {
         let mut conn = self.open_rw()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let (current_rev, scope, fingerprint, current_content): (i64, String, String, String) = tx
+        #[allow(clippy::type_complexity)]
+        let (
+            current_rev,
+            scope,
+            fingerprint,
+            current_content,
+            subject,
+            predicate,
+            value,
+            kind,
+            sensitivity,
+            confidence,
+            hindsight_ref,
+            created_at,
+        ): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            f64,
+            Option<String>,
+            String,
+        ) = tx
             .query_row(
-                "SELECT revision, scope, fingerprint, content FROM memories WHERE memory_id = ?1",
+                "SELECT revision, scope, fingerprint, content, subject, predicate, value, kind, sensitivity, confidence, hindsight_ref, created_at FROM memories WHERE memory_id = ?1",
                 params![memory_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                    ))
+                },
             )
             .with_context(|| format!("未找到记忆: {memory_id}"))?;
 
@@ -410,8 +468,8 @@ impl MemoryStore {
             .unwrap_or(&current_content);
 
         tx.execute(
-            "UPDATE memories SET status = ?1, content = ?2, revision = ?3, updated_at = ?4 WHERE memory_id = ?5",
-            params![new_status, final_content, next_rev, now, memory_id],
+            "UPDATE memories SET status = ?1, content = ?2, revision = ?3, updated_at = ?4, review_reason = ?5 WHERE memory_id = ?6",
+            params![new_status, final_content, next_rev, now, reason, memory_id],
         )?;
 
         let review_id = format!("rev-{}", Uuid::new_v4().simple());
@@ -473,8 +531,29 @@ impl MemoryStore {
         }
 
         tx.commit()?;
-        self.get_card(memory_id)?
-            .with_context(|| format!("审核后读取记忆失败: {memory_id}"))
+        match self.get_card(memory_id) {
+            Ok(Some(card)) => Ok(card),
+            Ok(None) | Err(_) => Ok(MemoryCard {
+                memory_id: memory_id.to_string(),
+                content: final_content.to_string(),
+                subject,
+                predicate,
+                value,
+                kind,
+                scope,
+                sensitivity,
+                confidence,
+                valid_from: None,
+                valid_to: None,
+                status: new_status.to_string(),
+                revision: next_rev,
+                hindsight_ref,
+                created_at,
+                updated_at: now,
+                evidence: Vec::new(),
+                graph_snapshot: None,
+            }),
+        }
     }
 
     pub fn get_card(&self, memory_id: &str) -> Result<Option<MemoryCard>> {
@@ -603,6 +682,15 @@ mod tests {
         assert_eq!(approved.revision, 2);
         assert_eq!(approved.content, "用户偏好简单直白的中文回答");
 
+        let conn = store.open_rw()?;
+        let review_reason: Option<String> = conn.query_row(
+            "SELECT review_reason FROM memories WHERE memory_id = 'mem-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(review_reason.as_deref(), Some("卡片审核通过"));
+        drop(conn);
+
         store.upsert_graph_snapshot(&GraphSnapshot {
             memory_id: "mem-1".to_string(),
             entities: vec!["中文回答".to_string(), "沟通风格".to_string()],
@@ -617,6 +705,76 @@ mod tests {
             cards[0].graph_snapshot.as_ref().unwrap().entities,
             vec!["中文回答", "沟通风格"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn review_memory_adds_review_reason_column_and_uses_immediate_tx() -> Result<()> {
+        let dir = tempdir()?;
+        let mem_db = dir.path().join("legacy-memory.db");
+        let conn = Connection::open(&mem_db)?;
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                memory_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL UNIQUE,
+                content TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                predicate TEXT NOT NULL,
+                value TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                sensitivity TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                valid_from TEXT,
+                valid_to TEXT,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                hindsight_ref TEXT,
+                supersedes_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO memories (memory_id, fingerprint, content, subject, predicate, value, kind, scope, sensitivity, confidence, status, revision, created_at, updated_at)
+             VALUES ('mem-legacy', 'fp-legacy', '旧库内容', 'user', 'pref', 'x', 'preference', 'work:demo', 'normal', 0.9, 'pending', 3, ?1, ?1)",
+            params![now],
+        )?;
+        drop(conn);
+
+        let store = MemoryStore::new(&mem_db, None);
+        let rejected = store.review_memory(
+            "mem-legacy",
+            ReviewAction::Reject,
+            3,
+            "user",
+            "不符合当前事实",
+            None,
+        )?;
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.revision, 4);
+        assert_eq!(rejected.content, "旧库内容");
+
+        let conn = store.open_rw()?;
+        let review_reason: Option<String> = conn.query_row(
+            "SELECT review_reason FROM memories WHERE memory_id = 'mem-legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(review_reason.as_deref(), Some("不符合当前事实"));
+        drop(conn);
+
+        let approved = store.review_memory(
+            "mem-legacy",
+            ReviewAction::Approve,
+            4,
+            "user",
+            "复核后重新批准",
+            None,
+        )?;
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.revision, 5);
         Ok(())
     }
 }

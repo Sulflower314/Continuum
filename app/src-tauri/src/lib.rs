@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -226,10 +227,51 @@ fn get_task_handoff(task_id: String) -> Result<Option<ctm_core::tasks::TaskHando
     store.get_handoff(&task_id).map_err(|e| e.to_string())
 }
 
+fn load_control_config_with_sync_inherit(
+    paths: &ContinuumPaths,
+) -> Result<ControlPanelConfig, String> {
+    if paths.control_config.exists() || !paths.sync_config.exists() {
+        return ControlPanelConfig::load_or_default(&paths.control_config)
+            .map_err(|e| e.to_string());
+    }
+    let raw = std::fs::read_to_string(&paths.sync_config)
+        .map_err(|e| format!("读取 sync-config.json 失败: {e}"))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 sync-config.json 失败: {e}"))?;
+    let mut config = ControlPanelConfig::default();
+    if let Some(obj) = doc.as_object() {
+        if let Some(v) = obj.get("sync_enabled").and_then(|v| v.as_bool()) {
+            config.sync_enabled = v;
+        }
+        if let Some(v) = obj
+            .get("schedule_interval_minutes")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v >= 1)
+        {
+            if let Ok(minutes) = u32::try_from(v) {
+                config.sync_interval_minutes = minutes;
+            }
+        }
+        if let Some(v) = obj.get("schedule_on_logon").and_then(|v| v.as_bool()) {
+            config.sync_on_logon = v;
+        }
+        if let Some(v) = obj.get("ai_daily_first").and_then(|v| v.as_bool()) {
+            config.ai_daily_summary = v;
+        }
+        if let Some(v) = obj.get("generated_dir").and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.obsidian_generated_dir = Some(trimmed.to_string());
+            }
+        }
+    }
+    Ok(config)
+}
+
 #[tauri::command]
 fn get_control_config() -> Result<ControlPanelConfig, String> {
     let paths = ContinuumPaths::discover();
-    ControlPanelConfig::load_or_default(&paths.control_config).map_err(|e| e.to_string())
+    load_control_config_with_sync_inherit(&paths)
 }
 
 #[tauri::command]
@@ -238,38 +280,63 @@ fn save_control_config(config: ControlPanelConfig) -> Result<ControlPanelConfig,
     config
         .save(&paths.control_config)
         .map_err(|e| e.to_string())?;
-    // 若存在既有 sync-config.json，同步更新共享字段，保持与后台同步引擎一致
+    // 若存在既有 sync-config.json，同步更新共享字段，保持与 Python 后台同步引擎一致
     if paths.sync_config.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&paths.sync_config) {
-            if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert("sync_enabled".into(), serde_json::json!(config.sync_enabled));
-                    obj.insert(
-                        "sync_interval_minutes".into(),
-                        serde_json::json!(config.sync_interval_minutes),
-                    );
-                    obj.insert("sync_on_logon".into(), serde_json::json!(config.sync_on_logon));
-                    obj.insert(
-                        "ai_daily_first".into(),
-                        serde_json::json!(config.ai_daily_summary),
-                    );
-                    if let Some(dir) = &config.obsidian_generated_dir {
-                        if !dir.trim().is_empty() {
-                            obj.insert("generated_dir".into(), serde_json::json!(dir.trim()));
-                        }
-                    }
-                    if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
-                        let _ = std::fs::write(&paths.sync_config, serialized);
-                    }
-                }
+        let raw = std::fs::read_to_string(&paths.sync_config)
+            .map_err(|e| format!("读取 sync-config.json 失败: {e}"))?;
+        let mut doc: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("解析 sync-config.json 失败: {e}"))?;
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "sync-config.json 根节点不是 JSON 对象".to_string())?;
+        obj.insert("sync_enabled".into(), serde_json::json!(config.sync_enabled));
+        obj.insert(
+            "schedule_interval_minutes".into(),
+            serde_json::json!(config.sync_interval_minutes),
+        );
+        obj.insert("schedule_on_logon".into(), serde_json::json!(config.sync_on_logon));
+        obj.insert(
+            "ai_daily_first".into(),
+            serde_json::json!(config.ai_daily_summary),
+        );
+        match config.obsidian_generated_dir.as_deref().map(str::trim) {
+            Some(dir) if !dir.is_empty() => {
+                obj.insert("generated_dir".into(), serde_json::json!(dir));
             }
+            _ => {
+                obj.insert("generated_dir".into(), serde_json::Value::Null);
+            }
+        }
+
+        let serialized = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("序列化 sync-config.json 失败: {e}"))?;
+        if let Some(parent) = paths.sync_config.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建配置目录失败: {e}"))?;
+        }
+        let tmp = paths
+            .sync_config
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, serialized).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("写入 sync-config.json 临时文件失败: {e}")
+        })?;
+        if let Err(e) = std::fs::rename(&tmp, &paths.sync_config) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("原子替换 sync-config.json 失败: {e}"));
         }
     }
     Ok(config)
 }
 
 #[tauri::command]
-fn run_sync_now(with_ai: bool) -> Result<ActionResult, String> {
+async fn run_sync_now(with_ai: bool) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_sync_now_inner(with_ai))
+        .await
+        .map_err(|e| format!("同步任务执行异常: {e}"))?
+}
+
+fn run_sync_now_inner(with_ai: bool) -> Result<ActionResult, String> {
     let Some((py, mut base_args)) = find_python_ctm() else {
         return Err("第 1 期过渡同步需要本机 Python ctm 环境，暂未找到 .venv".to_string());
     };
@@ -279,6 +346,7 @@ fn run_sync_now(with_ai: bool) -> Result<ActionResult, String> {
     } else {
         base_args.push("--no-ai".into());
     }
+    base_args.push("--json".into());
     let output = new_hidden_command(py.to_string_lossy().as_ref())
         .args(&base_args)
         .output()
@@ -288,25 +356,61 @@ fn run_sync_now(with_ai: bool) -> Result<ActionResult, String> {
     if !output.status.success() {
         return Err(if stderr.is_empty() { stdout } else { stderr });
     }
-    let mut message = if with_ai {
-        "已完成同步与 AI 复盘".to_string()
+    let val: serde_json::Value = serde_json::from_str(&stdout)
+        .map_err(|e| format!("解析同步 JSON 结果失败，无法确认同步是否成功: {e}"))?;
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let ai_mode = val
+        .get("ai_mode")
+        .or_else(|| val.get("ai_summary"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let ai_succeeded = matches!(ai_mode, "ai_generated" | "ai_cached");
+
+    let (ok, message) = if status == "skipped_locked" {
+        (
+            false,
+            "本次同步未执行：已有其他同步进程正在运行，已自动跳过（status=skipped_locked）"
+                .to_string(),
+        )
+    } else if status == "skipped_disabled" {
+        (
+            false,
+            "本次同步未执行：自动同步当前处于暂停状态（status=skipped_disabled）".to_string(),
+        )
+    } else if status != "ok" {
+        (
+            false,
+            format!("同步未完全成功（status={status}），请查看详情中的状态说明"),
+        )
+    } else if with_ai && !ai_succeeded {
+        (
+            false,
+            format!("同步已完成，但 AI 复盘未成功生成，已降级为离线模式（ai_mode={ai_mode}）"),
+        )
+    } else if with_ai {
+        (true, format!("已完成同步与 AI 复盘（ai_mode={ai_mode}）"))
     } else {
-        "已完成轻量小同步（离线）".to_string()
+        (true, "已完成轻量小同步（离线）".to_string())
     };
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
-        if val.get("status").and_then(|v| v.as_str()) == Some("skipped_locked") {
-            message = "已有其他同步进程正在运行，本次已自动跳过".to_string();
-        }
-    }
+
     Ok(ActionResult {
-        ok: true,
+        ok,
         message,
         detail: Some(stdout),
     })
 }
 
 #[tauri::command]
-fn run_extract_now(limit: Option<usize>) -> Result<ActionResult, String> {
+async fn run_extract_now(limit: Option<usize>) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_extract_now_inner(limit))
+        .await
+        .map_err(|e| format!("候选提取任务执行异常: {e}"))?
+}
+
+fn run_extract_now_inner(limit: Option<usize>) -> Result<ActionResult, String> {
     let Some((py, mut base_args)) = find_python_ctm() else {
         return Err("未找到本机 ctm 环境，无法执行候选提取".to_string());
     };
@@ -342,7 +446,13 @@ fn run_extract_now(limit: Option<usize>) -> Result<ActionResult, String> {
 /// 手动触发一次 Hindsight (A) 深度图谱整理：
 /// 按需临时拉起 A -> 同步已批准记忆并拉取实体快照写回 memory.db -> 若配置自动关闭则立即释放内存。
 #[tauri::command]
-fn run_graph_now() -> Result<ActionResult, String> {
+async fn run_graph_now() -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(run_graph_now_inner)
+        .await
+        .map_err(|e| format!("图谱整理任务执行异常: {e}"))?
+}
+
+fn run_graph_now_inner() -> Result<ActionResult, String> {
     let paths = ContinuumPaths::discover();
     let mut config = ControlPanelConfig::load_or_default(&paths.control_config)
         .map_err(|e| e.to_string())?;
@@ -372,16 +482,51 @@ fn run_graph_now() -> Result<ActionResult, String> {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(format!("同步记忆到 Hindsight 失败: {err}"));
         }
-        let sync_note = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // 只提取数量拼入摘要，绝不把含记忆正文的原始 stdout 持久化到 control-panel.json
+        let count_field = |v: Option<&serde_json::Value>| -> usize {
+            match v {
+                Some(val) => val
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| val.as_array().map(|arr| arr.len()))
+                    .unwrap_or(0),
+                None => 0,
+            }
+        };
+        let sync_note = match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+            Ok(val) => format!(
+                "队列同步已批准 {} 条、清理撤回 {} 条。",
+                count_field(val.get("synced")),
+                count_field(val.get("deleted"))
+            ),
+            Err(_) => "队列同步结果 JSON 解析失败（原文未记录）。".to_string(),
+        };
 
-        // 2. 拉取已批准记忆的实体图谱快照并写入本地 memory.db（A 关闭后仍可查看；空命中不覆盖已有非空快照）
+        // 2. 拉取非 restricted 的已批准记忆快照并写入本地 memory.db；restricted 正文绝不发往 Hindsight
         let store = MemoryStore::new(&paths.memory_db, Some(paths.evidence_db.clone()));
         let approved = store
-            .list_cards(Some("approved"), None, 50)
+            .list_cards(Some("approved"), None, 10_000)
             .map_err(|e| e.to_string())?;
+        let mut allowed_by_scope: HashMap<String, HashSet<String>> = HashMap::new();
+        for card in &approved {
+            if card.sensitivity != "restricted" {
+                allowed_by_scope
+                    .entry(card.scope.clone())
+                    .or_default()
+                    .insert(card.memory_id.clone());
+            }
+        }
+        let skipped_restricted = approved
+            .iter()
+            .filter(|c| c.sensitivity == "restricted")
+            .count();
         let mut snapshotted = 0usize;
         let mut skipped_empty = 0usize;
-        for card in &approved {
+        for card in approved
+            .iter()
+            .filter(|c| c.sensitivity != "restricted")
+            .take(50)
+        {
             let bank_id = format!(
                 "continuum-{}",
                 card.scope.replace(':', "-").replace('/', "-")
@@ -426,7 +571,12 @@ fn run_graph_now() -> Result<ActionResult, String> {
                                     }
                                 }
                             }
-                        } else if !related.contains(&doc_id.to_string()) {
+                        } else if allowed_by_scope
+                            .get(&card.scope)
+                            .map(|ids| ids.contains(doc_id))
+                            .unwrap_or(false)
+                            && !related.iter().any(|r| r == doc_id)
+                        {
                             related.push(doc_id.to_string());
                         }
                     }
@@ -448,8 +598,8 @@ fn run_graph_now() -> Result<ActionResult, String> {
             }
         }
         Ok(format!(
-            "已更新 {} 条离线图谱快照（跳过 {} 条未命中/无变化）。{}",
-            snapshotted, skipped_empty, sync_note
+            "已更新 {} 条离线图谱快照（跳过 {} 条未命中/无变化、{} 条 restricted 敏感记忆）。{}",
+            snapshotted, skipped_empty, skipped_restricted, sync_note
         ))
     })();
 

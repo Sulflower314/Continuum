@@ -66,7 +66,7 @@ export function mountControl(root: HTMLElement): () => void {
     render();
     try {
       const result = await api.runSyncNow(withAi);
-      toast(result.message, "ok", result.detail ?? undefined);
+      toast(result.message, result.ok ? "ok" : "warn", result.detail ?? undefined);
     } catch (error) {
       toast(withAi ? "同步 + AI 复盘失败" : "小同步失败", "error", errorMessage(error));
     } finally {
@@ -81,7 +81,7 @@ export function mountControl(root: HTMLElement): () => void {
     render();
     try {
       const result = await api.runGraphNow();
-      toast(result.message, "ok", result.detail ?? undefined);
+      toast(result.message, result.ok ? "ok" : "warn", result.detail ?? undefined);
       await load();
     } catch (error) {
       toast("深度图谱运行失败", "error", errorMessage(error));
